@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { registryTarget, verifyImage } from "./index";
+import {
+  checkStatement,
+  registryTarget,
+  sandboxTarget,
+  verifyImage,
+} from "./index";
 import build from "../testdata/browser/monitor-build.json";
+import sandboxBuild from "../testdata/release-v0.1.61/image-proof.json";
+import templateBuild from "../testdata/release-v0.1.61/template-proof.json";
 
 const registry = "https://registry.tinfoil.sh/scopes/" + "0".repeat(32);
 const config = new TextEncoder().encode("name: gpt-oss-120b\n");
@@ -50,6 +57,9 @@ test("rejects mismatched bytes, references, endpoints, and missing live connecti
     { url: "https://other.example" },
     { config_name: "/acme/monitor" },
     { config_name: "/acme/monitor/rev@other" },
+    { config_name: "/ACME/monitor/release-1" },
+    { config_name: "/acme/monitor/-revision" },
+    { config_name: `/acme/${"a".repeat(64)}/rev` },
     { config_digest: "f".repeat(64) },
   ])
     expect(() =>
@@ -62,6 +72,106 @@ test("rejects mismatched bytes, references, endpoints, and missing live connecti
   expect(() =>
     registryTarget({ ...row, connections: undefined }, config, registry),
   ).toThrow("config could not be confirmed");
+});
+
+test("only unnamed deployments can use an embedded config", () => {
+  const production = {
+    url: row.connections.production.url,
+    config_digest: digest,
+  };
+  const local = { ...row, connections: { production } };
+  const bytes = config.slice();
+  const target = sandboxTarget(local, bytes, "");
+  bytes.fill(0);
+  expect(target.verifier).toEqual({
+    embeddedReferences: { config: { bytes: config } },
+  });
+  expect(() => sandboxTarget(row, config, "")).toThrow("private Registry ID");
+  for (const domain of [
+    "",
+    "user@example.com",
+    "a.example/path",
+    "a.example?q=1",
+    "a..example",
+  ]) {
+    const endpoint = { ...production, url: `https://${domain}` };
+    expect(() =>
+      sandboxTarget(
+        { domain, connections: { production: endpoint } },
+        config,
+        "",
+      ),
+    ).toThrow();
+  }
+});
+
+const sandboxDigest =
+  "e023c7961fea9ee1d1118008b152dba5b6687ec0a16dc7e6f41ba189bdcef767";
+
+test("a proof must be a bounded, successful response", async () => {
+  for (const [response, reason] of [
+    [new Response(null, { status: 404 }), "No approved build evidence"],
+    [new Response(new Uint8Array((4 << 20) + 1)), "too large"],
+  ] as const) {
+    await expect(
+      verifyImage("sandbox", sandboxDigest, { fetch: async () => response }),
+    ).rejects.toThrow(reason);
+  }
+});
+
+test("requires the same signed sandbox image as Go", async () => {
+  const verify = (proof: unknown) =>
+    verifyImage("sandbox", sandboxDigest, {
+      fetch: async () => Response.json(proof),
+    });
+  await verify(sandboxBuild);
+  await expect(verify(templateBuild)).rejects.toThrow("approved release");
+  const corrupt = structuredClone(sandboxBuild);
+  corrupt.attestations[0].bundle.verificationMaterial.tlogEntries[0].inclusionProof.rootHash =
+    "AA==";
+  await expect(verify(corrupt)).rejects.toThrow("approved release");
+  const mixed = structuredClone(sandboxBuild);
+  Object.assign(mixed.attestations[0].bundle.verificationMaterial, {
+    x509CertificateChain: { certificates: [] },
+  });
+  await expect(verify(mixed)).rejects.toThrow("approved release");
+  await expect(
+    verify({
+      attestations: [...Array(16).fill(null), ...sandboxBuild.attestations],
+    }),
+  ).rejects.toThrow("approved release");
+});
+
+test("signed subject, workflow, source and run must agree with the certificate", () => {
+  const { payload, payloadType } =
+    sandboxBuild.attestations[0].bundle.dsseEnvelope;
+  const statement = JSON.parse(atob(payload));
+  const definition = statement.predicate.buildDefinition;
+  const run = statement.predicate.runDetails.metadata.invocationId;
+  const commit = definition.resolvedDependencies[0].digest.gitCommit;
+  const check = () =>
+    checkStatement(payloadType, statement, "sandbox", sandboxDigest, {
+      run,
+      commit,
+    });
+  expect(check()).toBe(true);
+  for (const [object, field] of [
+    [statement, "_type"],
+    [statement, "predicateType"],
+    [statement.subject[0], "name"],
+    [definition, "buildType"],
+    [definition.externalParameters.workflow, "ref"],
+    [definition.internalParameters.github, "repository_id"],
+    [definition.internalParameters.github, "repository_owner_id"],
+    [definition.resolvedDependencies[0], "uri"],
+    [definition.resolvedDependencies[0].digest, "gitCommit"],
+    [statement.predicate.runDetails.metadata, "invocationId"],
+  ]) {
+    const value = object[field];
+    object[field] = "wrong";
+    expect(check()).toBe(false);
+    object[field] = value;
+  }
 });
 
 test("requires image provenance for the exact workload and digest", async () => {
