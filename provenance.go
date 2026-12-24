@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
@@ -23,7 +25,8 @@ import (
 )
 
 const (
-	attestationsURLFormat = "https://github-proxy.tinfoil.sh/repos/%s/attestations"
+	attestationsProxyHost = "github-proxy.tinfoil.sh"
+	attestationsURLFormat = "https://" + attestationsProxyHost + "/repos/%s/attestations"
 	releaseAssetURLFormat = "https://github.com/%s/releases/download/%s/%s"
 	workflowSANFormat     = `https://github.com/%s/.github/workflows/%s@%s`
 )
@@ -76,7 +79,10 @@ func NewGitHub(userAgent string, timeout time.Duration) *GitHub {
 // fetchHTTPClient is updateHTTPClient.
 func fetchHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" || req.URL.User != nil || !releaseHost(req.URL.Host) {
+		if len(via) > 0 && strings.EqualFold(via[0].URL.Hostname(), attestationsProxyHost) {
+			return errors.New("attestation proxy redirects are not allowed")
+		}
+		if req.URL.Scheme != "https" || req.URL.User != nil || !publicRedirectHost(req.URL) {
 			return errors.New("update redirects must use HTTPS without credentials")
 		}
 		if len(via) >= fetchMaxRedirects {
@@ -86,12 +92,12 @@ func fetchHTTPClient(timeout time.Duration) *http.Client {
 	}}
 }
 
-func releaseHost(host string) bool {
-	switch host {
-	case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-proxy.tinfoil.sh":
-		return true
+func publicRedirectHost(u *url.URL) bool {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || u.Port() != "" || net.ParseIP(host) != nil {
+		return false
 	}
-	return false
+	return host != "localhost" && !strings.HasSuffix(host, ".localhost") && strings.Contains(host, ".")
 }
 
 func officialRepo(repo string) bool {

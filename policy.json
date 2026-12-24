@@ -20,6 +20,7 @@
   "maxConfigBytes": 1048576,
   "configDepth": 64,
   "configNodes": 16384,
+  "jsonConfigMinVersion": "0.15.5-rc.1",
   "imageWorkflow": "tinfoil-release.yml",
   "imageRef": "refs/heads/main",
   "templateWorkflow": "tinfoil-release-publish.yml",

@@ -108,12 +108,32 @@ func TestReleaseFetchConstraints(t *testing.T) {
 			t.Fatalf("failed to reject tag %q locally: %v", tag, err)
 		}
 	}
-	for _, target := range []string{"http://github.com", "https://github.com.example", "https://user@github.com", "https://github.com:8443"} {
+	githubOrigin, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://github.com/tinfoilsh/confidential-agent-sandbox/releases/download/v1/tinfoil-config.yml", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyOrigin, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://github-proxy.tinfoil.sh/repos/tinfoilsh/confidential-agent-sandbox/attestations/sha256:00", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"https://release-assets.githubusercontent.com/asset", "https://cdn.github-assets.example/asset"} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if client.client.CheckRedirect(req, nil) == nil {
+		if err := client.client.CheckRedirect(req, []*http.Request{githubOrigin}); err != nil {
+			t.Errorf("rejected public HTTPS asset redirect to %s: %v", target, err)
+		}
+		if client.client.CheckRedirect(req, []*http.Request{proxyOrigin}) == nil {
+			t.Errorf("accepted attestation proxy redirect to %s", target)
+		}
+	}
+	for _, target := range []string{"http://github.com", "https://user@github.com", "https://github.com:8443", "https://127.0.0.1/asset", "https://169.254.169.254/asset", "https://localhost/asset", "https://internal.localhost/asset", "https://intranet/asset"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if client.client.CheckRedirect(req, []*http.Request{githubOrigin}) == nil {
 			t.Errorf("accepted redirect to %s", target)
 		}
 	}

@@ -34,6 +34,8 @@ const cvmGPUBuild = "+gpu"
 // A volume a bunker deployed from its own config may add beside the release's: data only, mounted at /mnt/<name>.
 var extraVolume = regexp.MustCompile(policy.VolumePattern)
 
+var sha256DigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 var (
 	releaseDirectSettings = fmt.Sprintf(`{"cvm-network":{"inbound-ports":%s}}`, policy.DirectPorts)
 	releaseCertProxyTLS   = fmt.Sprintf(`{"shim":{"tls-mode":%q}}`, policy.DirectTLS)
@@ -105,8 +107,9 @@ func renderedJSONRelease(template []byte, row Deployment, env map[string]string,
 	if err := errors.Join(json.Unmarshal(translated, &want), readJSONConfig(row.Config, &got)); err != nil {
 		return err
 	}
+	takeOwnChoices(want, got, custom)
 	if row.Repo == SandboxRepo() || custom {
-		if err := bunkerJSONTemplate(want, got, env, custom); err != nil {
+		if err := bunkerJSONTemplate(want, got, env); err != nil {
 			return err
 		}
 	}
@@ -138,12 +141,11 @@ func bunkerTemplate(want, got *yaml.Node, env map[string]string) error {
 
 // bunkerJSONTemplate is bunkerTemplate for a JSON config, where a bunker also
 // picks its own choices.
-func bunkerJSONTemplate(want, got map[string]any, env map[string]string, custom bool) error {
+func bunkerJSONTemplate(want, got map[string]any, env map[string]string) error {
 	var direct, certProxy map[string]any
 	if err := errors.Join(json.Unmarshal([]byte(releaseDirectSettings), &direct), json.Unmarshal([]byte(releaseCertProxyTLS), &certProxy)); err != nil {
 		return err
 	}
-	takeOwnChoices(want, got, custom)
 	if env[DirectEnv] == policy.DirectMode {
 		overlayJSON(want, direct)
 		// Bunkers created before the owner relay still carry cert-proxy.
@@ -161,11 +163,19 @@ func bunkerJSONTemplate(want, got map[string]any, env map[string]string, custom 
 func takeOwnChoices(want, got map[string]any, custom bool) {
 	build, _ := got["cvm-version"].(string)
 	release, _ := want["cvm-version"].(string)
-	if gpu, ok := policy.GPUBuilds[release]; ok && build == gpu && got["gpus"] != nil {
+	if got["gpus"] != nil {
+		gpuAccepted := false
+		if gpu, known := policy.GPUBuilds[release]; known {
+			gpuAccepted = build == gpu
+		} else {
+			pinned, cpuDigest, cpuOK := strings.Cut(release, "@sha256:")
+			built, gpuDigest, gpuOK := strings.Cut(build, "@sha256:")
+			gpuAccepted = cpuOK && gpuOK && pinned != "" && built == pinned+cvmGPUBuild && sha256DigestPattern.MatchString(gpuDigest) && gpuDigest != cpuDigest
+		}
+		if !gpuAccepted {
+			return
+		}
 		want["cvm-version"] = build
-	}
-	if got["gpus"] != nil && !strings.Contains(build, cvmGPUBuild+"@sha256:") {
-		return
 	}
 	for _, name := range customResources {
 		if size, ok := got[name].(float64); ok && size >= 1 && size <= maxSafeInteger && math.Trunc(size) == size {

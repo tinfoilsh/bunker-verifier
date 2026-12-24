@@ -12,40 +12,41 @@ import (
 var policyJSON []byte
 
 type trustPolicy struct {
-	Repositories     struct{ Monitor, Sandbox string }
-	RepositoryIDs    struct{ Monitor, Sandbox string }
-	OrganizationID   string
-	Issuer           string
-	Runner           string
-	Trigger          string
-	BundleType       string
-	PayloadType      string
-	StatementType    string
-	PredicateType    string
-	BuildType        string
-	MaxBundles       int
-	MaxConfigBytes   int
-	ConfigDepth      int
-	ConfigNodes      int
-	CommitPattern    string
-	TagPattern       string
-	ImageWorkflow    string
-	ImageRef         string
-	TemplateWorkflow string
-	TemplateName     string
-	ImageRegistry    string
-	Resources        []string
-	GPUBuilds        map[string]string
-	GPUContainer     map[string]any
-	DirectPorts      json.RawMessage
-	DirectTLS        string
-	DirectMode       string
-	InstancePattern  string
-	VolumePattern    string
-	ImagePattern     string
-	HostKey          string
-	SessionKey       string
-	MaxProofBytes    int
+	Repositories         struct{ Monitor, Sandbox string }
+	RepositoryIDs        struct{ Monitor, Sandbox string }
+	OrganizationID       string
+	Issuer               string
+	Runner               string
+	Trigger              string
+	BundleType           string
+	PayloadType          string
+	StatementType        string
+	PredicateType        string
+	BuildType            string
+	MaxBundles           int
+	MaxConfigBytes       int
+	ConfigDepth          int
+	ConfigNodes          int
+	JSONConfigMinVersion string
+	CommitPattern        string
+	TagPattern           string
+	ImageWorkflow        string
+	ImageRef             string
+	TemplateWorkflow     string
+	TemplateName         string
+	ImageRegistry        string
+	Resources            []string
+	GPUBuilds            map[string]string
+	GPUContainer         map[string]any
+	DirectPorts          json.RawMessage
+	DirectTLS            string
+	DirectMode           string
+	InstancePattern      string
+	VolumePattern        string
+	ImagePattern         string
+	HostKey              string
+	SessionKey           string
+	MaxProofBytes        int
 }
 
 var policy = loadPolicy()
@@ -57,6 +58,7 @@ func loadPolicy() trustPolicy {
 	}
 	if p.Issuer == "" || p.Runner == "" || p.ImageRef == "" || p.ImageWorkflow == "" || p.TemplateWorkflow == "" ||
 		p.RepositoryIDs.Monitor == "" || p.RepositoryIDs.Sandbox == "" || p.OrganizationID == "" || p.ConfigNodes <= 0 ||
+		p.JSONConfigMinVersion == "" ||
 		p.Trigger == "" || p.BundleType == "" || p.PayloadType == "" || p.StatementType == "" || p.BuildType == "" ||
 		p.PredicateType == "" || p.MaxBundles <= 0 || p.MaxConfigBytes <= 0 || p.ConfigDepth <= 0 || p.CommitPattern == "" || p.TagPattern == "" ||
 		p.TemplateName == "" || p.ImageRegistry == "" || p.Repositories.Sandbox == "" || p.Repositories.Monitor == "" ||
