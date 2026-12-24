@@ -163,7 +163,10 @@ export function registryTarget(
     );
   const reference = `${name[1]}/${name[2]}@${name[3]}@sha256:${connection.config_digest}`;
   parseReference(reference);
-  return { url: connection.url, reference, registry };
+  return {
+    url: connection.url,
+    trust: { kind: "projectPin", project: reference, registryIDs: [registry] },
+  } as const;
 }
 
 // A sandbox deployed from a config file has no registry name, so its verifier
@@ -174,17 +177,13 @@ export function sandboxTarget(
   registry: string,
 ) {
   const name = row.connections?.production?.config_name;
-  if (name !== undefined && name !== "") {
-    const { reference } = registryTarget(row, config, registry);
-    return { reference, verifier: { configRegistryIDs: [registry] } };
-  }
-  validateTarget(row, config);
+  if (name !== undefined && name !== "")
+    return registryTarget(row, config, registry);
+  const { url } = validateTarget(row, config);
   return {
-    reference: "",
-    verifier: {
-      embeddedReferences: { config: { bytes: new Uint8Array(config) } },
-    },
-  };
+    url,
+    trust: { kind: "embeddedConfig", bytes: new Uint8Array(config) },
+  } as const;
 }
 
 export type RegistryTarget = ReturnType<typeof registryTarget>;

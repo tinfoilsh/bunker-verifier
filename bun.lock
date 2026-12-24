@@ -7,7 +7,7 @@
       "dependencies": {
         "@freedomofpress/sigstore-browser": "0.3.1",
         "@noble/hashes": "2.4.0",
-        "@tinfoilsh/verifier": "2.0.0-rc.1",
+        "@tinfoilsh/verifier": "2.1.0",
         "canonicalize": "5.1.0",
         "yaml": "2.9.1",
       },
@@ -29,7 +29,7 @@
 
     "@noble/hashes": ["@noble/hashes@2.4.0", "", {}, "sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA=="],
 
-    "@tinfoilsh/verifier": ["@tinfoilsh/verifier@2.0.0-rc.1", "", { "dependencies": { "@freedomofpress/crypto-browser": "^0.3.0", "@freedomofpress/sigstore-browser": "^0.3.0", "@freedomofpress/tuf-browser": "^0.3.0", "yaml": "^2.9.1" } }, "sha512-QnvTVS451R7q9557rea60QBeLgy49VFmnowmi1mLc/dE5SkIx0qosuwqCv1se2bVnWMwKmx4MrrgANxCQrIisg=="],
+    "@tinfoilsh/verifier": ["@tinfoilsh/verifier@2.1.0", "", { "dependencies": { "@freedomofpress/crypto-browser": "^0.3.0", "@freedomofpress/sigstore-browser": "^0.3.0", "@freedomofpress/tuf-browser": "^0.3.0" } }, "sha512-AkTFUMQxom5F+Vl+PSeFKneWAgYDY2TVxGx8JnFyjVm5hHyyeWCwE/6DG2TlyFq/AaP1yUV96EnKwc3lgxbSdA=="],
 
     "@types/bun": ["@types/bun@1.3.10", "", { "dependencies": { "bun-types": "1.3.10" } }, "sha512-0+rlrUrOrTSskibryHbvQkDOWRJwJZqZlxrUs1u4oOoTln8+WIXBPmAuCF35SWB2z4Zl3E84Nl/D0P7803nigQ=="],
 

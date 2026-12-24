@@ -28,8 +28,11 @@ const row = {
 test("pins the selected private registry and exact config revision and digest", () => {
   expect(registryTarget(row, config, registry)).toEqual({
     url: row.connections!.production!.url,
-    reference: `acme/monitor@release-1@sha256:${digest}`,
-    registry,
+    trust: {
+      kind: "projectPin",
+      project: `acme/monitor@release-1@sha256:${digest}`,
+      registryIDs: [registry],
+    },
   });
 });
 
@@ -83,9 +86,7 @@ test("only unnamed deployments can use an embedded config", () => {
   const bytes = config.slice();
   const target = sandboxTarget(local, bytes, "");
   bytes.fill(0);
-  expect(target.verifier).toEqual({
-    embeddedReferences: { config: { bytes: config } },
-  });
+  expect(target.trust).toEqual({ kind: "embeddedConfig", bytes: config });
   expect(() => sandboxTarget(row, config, "")).toThrow("private Registry ID");
   for (const domain of [
     "",

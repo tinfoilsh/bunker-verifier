@@ -159,8 +159,11 @@ test("Perimeter verification requires its own image and owner", async () => {
     );
     expect(target).toEqual({
       url: row.connections.production.url,
-      reference: `acme/test@release@sha256:${row.connections.production.config_digest}`,
-      registry,
+      trust: {
+        kind: "projectPin",
+        project: `acme/test@release@sha256:${row.connections.production.config_digest}`,
+        registryIDs: [registry],
+      },
     });
   } finally {
     proof.mockRestore();
@@ -180,8 +183,12 @@ test("a failed official build check cannot fall back to custom approval", async 
   try {
     await expect(verify()).rejects.toThrow("approved release");
     expect(await verify()).toEqual({
-      reference: `acme/test@release@sha256:${row.connections.production.config_digest}`,
-      verifier: { configRegistryIDs: [registry] },
+      url: row.connections.production.url,
+      trust: {
+        kind: "projectPin",
+        project: `acme/test@release@sha256:${row.connections.production.config_digest}`,
+        registryIDs: [registry],
+      },
     });
   } finally {
     proof.mockRestore();
@@ -229,9 +236,7 @@ test("a custom image needs explicit approval and pins the same bytes", async () 
     signal,
     (value) => value === image,
   );
-  expect(target.verifier).toEqual({
-    embeddedReferences: { config: { bytes } },
-  });
+  expect(target.trust).toEqual({ kind: "embeddedConfig", bytes });
 });
 
 test("each protocol uses its own attested key", () => {
