@@ -7,6 +7,13 @@ evidence to identify the session key.
 
 [Bunker security](https://docs.tinfoil.sh/bunkers/security)
 
+## Development
+
+```sh
+go test -race ./...
+go vet ./...
+```
+
 ## Reporting Vulnerabilities
 
 Please report security vulnerabilities by either:

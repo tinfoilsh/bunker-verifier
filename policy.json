@@ -1,0 +1,24 @@
+{
+  "repositories": {
+    "monitor": "tinfoilsh/confidential-agent-monitor",
+    "sandbox": "tinfoilsh/confidential-agent-sandbox"
+  },
+  "issuer": "https://token.actions.githubusercontent.com",
+  "runner": "github-hosted",
+  "imageWorkflow": "tinfoil-release.yml",
+  "imageRef": "refs/heads/main",
+  "templateWorkflow": "tinfoil-release-publish.yml",
+  "templateName": "tinfoil-config.yml",
+  "imageRegistry": "ghcr.io/",
+  "resources": ["cpus", "memory", "gpus"],
+  "gpuContainer": { "runtime": "nvidia", "gpus": "all" },
+  "directPorts": [22],
+  "directTLS": "cert-proxy",
+  "directMode": "1",
+  "instancePattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+  "volumePattern": "^[a-z0-9][a-z0-9-]*$",
+  "imagePattern": "^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
+  "hostKey": "host-ssh",
+  "sessionKey": "owner-session",
+  "maxProofBytes": 4194304
+}
