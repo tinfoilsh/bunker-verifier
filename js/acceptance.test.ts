@@ -78,6 +78,28 @@ test("legacy guest bindings use a single plain YAML document", () => {
     "cvm-version": legacy["cvm-version"],
   });
   expect(sandboxImage([source], encode(raw), expected)).toBe(expectedImage);
+  const earlierYAML = stringify({
+    ...legacy,
+    "cvm-version":
+      "0.15.4@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  });
+  expect(measuredEnv(earlierYAML).SANDBOX_OWNER_PUBLIC_KEY).toBe(
+    expected.owner,
+  );
+  expect(() => sandboxImage([source], encode(earlierYAML), expected)).toThrow(
+    "unexpected cvm-version",
+  );
+  const rc0YAML = stringify({ ...legacy, "cvm-version": "0.15.5-rc.0" });
+  expect(measuredEnv(rc0YAML).SANDBOX_OWNER_PUBLIC_KEY).toBe(expected.owner);
+  for (const modern of ["0.15.5-rc.1", "0.15.5-rc.2", "0.15.5", "not-semver"]) {
+    const rawYAML = stringify({ ...legacy, "cvm-version": modern });
+    if (modern === "not-semver")
+      expect(measuredEnv(rawYAML).SANDBOX_OWNER_PUBLIC_KEY).toBe(
+        expected.owner,
+      );
+    else expect(() => measuredEnv(rawYAML)).toThrow("expected canonical JSON");
+  }
+  expect(() => measuredEnv(canonicalize(legacy)!)).toThrow("canonical JSON");
   for (const text of [
     raw + "---\nother: true\n",
     raw + "memory: 8192\n",
@@ -130,6 +152,8 @@ test("Perimeter verification requires its own image and owner", async () => {
   const digest =
     "2c7a121c06e78a68110a0caf28c3388a1afbcaabb69f1683c769e1d5a5fb6429";
   const monitor = {
+    cpus: 2,
+    memory: 2048,
     "cvm-version":
       "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4",
     containers: [
@@ -143,6 +167,9 @@ test("Perimeter verification requires its own image and owner", async () => {
   monitor.containers[0].env[0].MONITOR_OWNER_PUBLIC_KEY = expected.owner;
   const read = (owner: string) =>
     monitorDigest(trusted, encode(canonicalize(monitor)!), { owner });
+  expect(read(expected.owner)).toBe(digest);
+  monitor.cpus = 8;
+  monitor.memory = 16384;
   expect(read(expected.owner)).toBe(digest);
   expect(() => read("other")).toThrow("MONITOR_OWNER_PUBLIC_KEY");
   const row = rowFor(canonicalize(monitor)!);

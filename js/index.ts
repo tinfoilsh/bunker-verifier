@@ -73,8 +73,9 @@ const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_SLUG_LENGTH = 63;
 const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const MAX_HOST_LENGTH = 253;
-const LEGACY_CVM =
-  "0.15.3-rc.1@sha256:ddd2e76a629df1bd4ec507441a387ac5db010ebc1bda3e372756e095df8692eb";
+const SEMVER =
+  /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const NUMERIC = /^\d+$/;
 // The measured settings the controlplane renders only into a perimeterless sandbox.
 const PERIMETERLESS_INBOUND_PORTS = policy.directPorts;
 // Perimeterless sandboxes that have not been updated still measure this TLS mode.
@@ -84,18 +85,17 @@ export const OWNER_SOCKET = "/owner/ws";
 // the template of the build it stands in for.
 const SANDBOX_TEMPLATE =
   "0.15.5-rc.3@sha256:2aec25a363b4eedc87d0d813d4cdf63885d2efbe13cbef87499afe2ab4d09454";
+const MONITOR_TEMPLATE =
+  "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4";
 const SANDBOX_CVM_BUILDS = new Map<string, string>();
+// CVM builds a running Perimeter may still pin, each checked against the template that replaced its own.
+const MONITOR_CVM_BUILDS = new Map<string, string>();
 for (const [cpu, gpu] of Object.entries(policy.gpuBuilds)) {
   SANDBOX_CVM_BUILDS.set(cpu, SANDBOX_TEMPLATE);
   SANDBOX_CVM_BUILDS.set(gpu, SANDBOX_TEMPLATE);
+  MONITOR_CVM_BUILDS.set(cpu, MONITOR_TEMPLATE);
+  MONITOR_CVM_BUILDS.set(gpu, MONITOR_TEMPLATE);
 }
-// CVM builds a running Perimeter may still pin, each checked against the template that replaced its own.
-const MONITOR_CVM_BUILDS = new Map([
-  [
-    SANDBOX_TEMPLATE,
-    "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4",
-  ],
-]);
 // Sizes a sandbox chooses for itself; its host bounds them.
 const SANDBOX_RESOURCES = policy.resources;
 const GPU_CONTAINER = policy.gpuContainer;
@@ -284,6 +284,42 @@ function validateJSON(value: unknown, depth = 0) {
     for (const item of Object.values(value)) validateJSON(item, depth + 1);
 }
 
+function compareSemver(a: string, b: string): number {
+  const left = SEMVER.exec(a);
+  const right = SEMVER.exec(b);
+  if (!left || !right) return -1;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(left[i]) - Number(right[i]);
+    if (diff !== 0) return diff;
+  }
+  const preA = left[4];
+  const preB = right[4];
+  if (!preA && !preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
+    const idA = partsA[i];
+    const idB = partsB[i];
+    if (idA === undefined) return -1;
+    if (idB === undefined) return 1;
+    if (idA === idB) continue;
+    const numA = NUMERIC.test(idA);
+    const numB = NUMERIC.test(idB);
+    if (numA && numB) return Number(idA) - Number(idB);
+    if (numA !== numB) return numA ? -1 : 1;
+    return idA < idB ? -1 : 1;
+  }
+  return 0;
+}
+
+function requiresJSON(cvmVersion: unknown): boolean {
+  if (typeof cvmVersion !== "string") return false;
+  const [version] = cvmVersion.split("@sha256:");
+  return compareSemver(version, policy.jsonConfigMinVersion) >= 0;
+}
+
 // A config is canonical JSON from tinfoil-config's JSON cut-off on, YAML before
 // it. Compiled-in templates are trusted, so their JSON may be formatted.
 function readConfig(text: string, canonical = true): unknown {
@@ -294,13 +330,19 @@ function readConfig(text: string, canonical = true): unknown {
     value = JSON.parse(text);
   } catch {
     const doc = strictYAML(text) as Record<string, unknown> | null;
-    if (canonical && doc?.["cvm-version"] !== LEGACY_CVM)
+    if (canonical && requiresJSON(doc?.["cvm-version"]))
       reject("expected canonical JSON for this runtime");
     return doc;
   }
   if (canonical) {
     validateJSON(value);
-    if (canonicalize(value) !== text) reject("it is not canonical JSON");
+    if (
+      !requiresJSON(
+        (value as Record<string, unknown> | null)?.["cvm-version"],
+      ) ||
+      canonicalize(value) !== text
+    )
+      reject("it is not canonical JSON");
   }
   return value;
 }
@@ -324,13 +366,15 @@ function pinned(
   const version = config["cvm-version"];
   if (typeof version !== "string" || !version)
     return reject("missing cvm-version");
-  const pin = builds.get(version) ?? version;
+  const parsed = templates.map(
+    (template) => readConfig(template, false) as Record<string, any>,
+  );
+  const pin = builds.get(version);
   const template =
-    templates
-      .map((template) => readConfig(template, false) as Record<string, any>)
-      .find((template) => template["cvm-version"] === pin) ??
+    parsed.find((item) => item["cvm-version"] === version) ??
+    (pin ? parsed.find((item) => item["cvm-version"] === pin) : undefined) ??
     reject("unexpected cvm-version");
-  return { ...template, "cvm-version": version };
+  return structuredClone({ ...template, "cvm-version": version });
 }
 
 export const imagePattern = (workload: Workload) =>
@@ -430,19 +474,54 @@ function check(
   return digest ?? reject("no image");
 }
 
+function applyGPU(
+  expected: Record<string, any>,
+  deployment: Record<string, unknown>,
+) {
+  const { gpus } = deployment;
+  if (
+    (gpus !== undefined) !==
+    Object.values(policy.gpuBuilds).includes(expected["cvm-version"])
+  )
+    reject("GPU selection does not match the runtime");
+  if (gpus !== undefined) {
+    expected.gpus = gpus;
+    Object.assign(expected.containers[0], GPU_CONTAINER);
+  }
+}
+
+function allowResourceSize(
+  expected: Record<string, any>,
+  path: string[],
+  value: unknown,
+): boolean {
+  if (
+    !requiresJSON(expected["cvm-version"]) ||
+    path.length !== 1 ||
+    !SANDBOX_RESOURCES.includes(path[0])
+  )
+    return false;
+  if (!Number.isSafeInteger(value) || (value as number) <= 0)
+    reject(`unexpected ${path[0]}`);
+  return true;
+}
+
 export const monitorDigest = (
   templates: string[],
   config: Uint8Array,
   expect: { owner: string },
 ) => {
   const deployment = attested(config);
+  const expected = pinned(templates, deployment, MONITOR_CVM_BUILDS);
+  applyGPU(expected, deployment);
   return check(
     imagePattern("monitor"),
-    pinned(templates, deployment, MONITOR_CVM_BUILDS),
+    expected,
     deployment,
     {
       MONITOR_OWNER_PUBLIC_KEY: (v) => OWNER_KEY.test(v) && v === expect.owner,
     },
+    (path, value) => allowResourceSize(expected, path, value),
   );
 };
 
@@ -457,17 +536,9 @@ export const sandboxImage = (
 ) => {
   const deployment = attested(config);
   const expected = pinned(templates, deployment, SANDBOX_CVM_BUILDS);
-  const { gpus, volumes } = deployment;
+  const { volumes } = deployment;
   const names = new Set(expected.volumes.map((v: { name: string }) => v.name));
-  if (
-    (gpus !== undefined) !==
-    Object.values(policy.gpuBuilds).includes(expected["cvm-version"])
-  )
-    reject("GPU selection does not match the runtime");
-  if (gpus !== undefined) {
-    expected.gpus = gpus;
-    Object.assign(expected.containers[0], GPU_CONTAINER);
-  }
+  applyGPU(expected, deployment);
   for (const volume of Array.isArray(volumes)
     ? volumes.slice(expected.volumes.length)
     : []) {
@@ -495,11 +566,7 @@ export const sandboxImage = (
       NO_MONITOR: (v) => v === NO_MONITOR[expect.mode],
     },
     (path, value) => {
-      if (path.length === 1 && SANDBOX_RESOURCES.includes(path[0])) {
-        if (!Number.isSafeInteger(value) || (value as number) <= 0)
-          reject(`unexpected ${path[0]}`);
-        return true;
-      }
+      if (allowResourceSize(expected, path, value)) return true;
       if (path.length === 2 && path[0] === "models") {
         // The rest of the model is then matched against the pack it names.
         Object.assign(

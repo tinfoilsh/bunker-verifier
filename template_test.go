@@ -177,6 +177,36 @@ func TestReleaseChoosesSizesAndCVMBuild(t *testing.T) {
 			expect(t, checkSandbox([]byte(template), config), test.message)
 		})
 	}
+
+	t.Run("future CVM release GPU build", func(t *testing.T) {
+		const futureCPU = "0.99.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		const futureGPU = "0.99.0+gpu@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		futureTemplate := strings.Replace(template, cpu, futureCPU, 1)
+		futureOwn := slices.Clone(own)
+		futureOwn[2] = releaseChange{futureCPU, futureGPU}
+		expect(t, checkSandbox([]byte(futureTemplate), storedJSONConfig(t, changedRelease(t, futureTemplate, futureOwn...))), "")
+		sameDigest := slices.Clone(futureOwn)
+		sameDigest[2] = releaseChange{futureCPU, "0.99.0+gpu@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+		expect(t, checkSandbox([]byte(futureTemplate), storedJSONConfig(t, changedRelease(t, futureTemplate, sameDigest...))), "differs")
+	})
+
+	t.Run("Perimeter sizes without sandbox direct overrides", func(t *testing.T) {
+		monitorTemplate := changedRelease(t, template,
+			releaseChange{SandboxRepo(), MonitorRepo()},
+			releaseChange{releaseOwnerParameter, `MONITOR_OWNER_PUBLIC_KEY: ""`},
+			releaseChange{"      - " + releaseDirectParameter + "\n", ""},
+		)
+		resized := storedJSONConfig(t, changedRelease(t, monitorTemplate,
+			releaseChange{`MONITOR_OWNER_PUBLIC_KEY: ""`, `MONITOR_OWNER_PUBLIC_KEY: "owner-key"`},
+			releaseChange{"cpus: 4", "cpus: 8"},
+			releaseChange{"memory: 8192", "memory: 16384"},
+		))
+		expect(t, CheckTemplate([]byte(monitorTemplate), Deployment{Repo: MonitorRepo(), Config: resized}, false), "")
+		withDirectPorts := storedJSONConfig(t, changedRelease(t, monitorTemplate,
+			releaseChange{`MONITOR_OWNER_PUBLIC_KEY: ""`, `MONITOR_OWNER_PUBLIC_KEY: "owner-key"`},
+		)+releaseDirectNetwork)
+		expect(t, CheckTemplate([]byte(monitorTemplate), Deployment{Repo: MonitorRepo(), Config: withDirectPorts}, false), "differs")
+	})
 }
 
 func TestYAMLReleaseParametersAreStrings(t *testing.T) {
