@@ -59,7 +59,8 @@ func serveBundle(t *testing.T, bundle []byte) *httptest.Server {
 
 func TestVerifyOneAttestationVerifiesRealBundle(t *testing.T) {
 	server := serveBundle(t, fixtureBundleSnappy)
-	ok, err := verifyOneAttestation(context.Background(), server.Client(), server.URL, fixtureDigest(t), fixtureSAN("v0.19.9"))
+	client := &GitHub{client: server.Client()}
+	ok, err := client.verifyOneAttestation(context.Background(), server.URL, fixtureDigest(t), fixtureSAN("v0.19.9"))
 	if err != nil || !ok {
 		t.Fatalf("the real bundle: %v, %v", ok, err)
 	}
@@ -95,7 +96,8 @@ func TestVerifyOneAttestationRejects(t *testing.T) {
 			if tc.http {
 				url = strings.Replace(url, "https://", "http://", 1)
 			}
-			ok, err := verifyOneAttestation(context.Background(), server.Client(), url, tc.digest, tc.san)
+			client := &GitHub{client: server.Client()}
+			ok, err := client.verifyOneAttestation(context.Background(), url, tc.digest, tc.san)
 			if ok || err == nil || !strings.Contains(err.Error(), tc.message) {
 				t.Fatalf("got %v, %v, want %q", ok, err, tc.message)
 			}
@@ -124,11 +126,13 @@ func TestVerifyAttestationWalksTheListing(t *testing.T) {
 		json.NewEncoder(w).Encode(listing)
 	}))
 	defer server.Close()
-	if err := verifyAttestation(context.Background(), server.Client(), digest, server.URL, fixtureSAN("v0.19.9")); err != nil {
+	client := NewGitHub("", 0)
+	client.client.Transport = server.Client().Transport
+	if err := client.verifyAttestation(context.Background(), digest, server.URL, fixtureSAN("v0.19.9")); err != nil {
 		t.Fatalf("the listed bundle: %v", err)
 	}
 	other := sha256.Sum256([]byte("an unattested archive"))
-	if err := verifyAttestation(context.Background(), server.Client(), other, server.URL, fixtureSAN("v0.19.9")); err == nil || !strings.Contains(err.Error(), "no attestations") {
+	if err := client.verifyAttestation(context.Background(), other, server.URL, fixtureSAN("v0.19.9")); err == nil || !strings.Contains(err.Error(), "no attestations") {
 		t.Fatalf("an unlisted digest: %v", err)
 	}
 }

@@ -54,7 +54,8 @@ type ProvenanceVerifier interface {
 // GitHub fetches release assets from GitHub and verifies their provenance
 // from GitHub's attestations, as tinfoil-cli does.
 type GitHub struct {
-	client *http.Client
+	client    *http.Client
+	userAgent string
 }
 
 var (
@@ -63,7 +64,15 @@ var (
 )
 
 // NewGitHub is a GitHub over HTTPS with the CLI's redirect rules.
-func NewGitHub() *GitHub { return &GitHub{client: fetchHTTPClient(fetchTimeout)} }
+func NewGitHub(userAgent string, timeout time.Duration) *GitHub {
+	if timeout <= 0 {
+		timeout = fetchTimeout
+	}
+	if userAgent == "" {
+		userAgent = fetchUserAgent
+	}
+	return &GitHub{client: fetchHTTPClient(timeout), userAgent: userAgent}
+}
 
 // fetchHTTPClient is updateHTTPClient.
 func fetchHTTPClient(timeout time.Duration) *http.Client {
@@ -79,12 +88,12 @@ func fetchHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func (g *GitHub) FetchReleaseAsset(ctx context.Context, repo, tag, name string, limit int64) ([]byte, error) {
-	return fetchData(ctx, g.client, fmt.Sprintf(releaseAssetURLFormat, repo, url.PathEscape(tag), name), limit)
+	return g.fetchData(ctx, fmt.Sprintf(releaseAssetURLFormat, repo, url.PathEscape(tag), name), limit)
 }
 
 // VerifyProvenance is the CLI's.
 func (g *GitHub) VerifyProvenance(ctx context.Context, repo, workflow, ref string, digest [sha256.Size]byte) error {
-	return verifyAttestation(ctx, g.client, digest, fmt.Sprintf(attestationsURLFormat, repo), workflowSAN(repo, workflow, ref))
+	return g.verifyAttestation(ctx, digest, fmt.Sprintf(attestationsURLFormat, repo), workflowSAN(repo, workflow, ref))
 }
 
 // workflowSAN is the signing certificate identity of repo's workflow run
@@ -115,9 +124,9 @@ type attestationEnvelope struct {
 	} `json:"attestations"`
 }
 
-func verifyAttestation(ctx context.Context, client *http.Client, digest [sha256.Size]byte, endpointBase, expectedSAN string) error {
+func (g *GitHub) verifyAttestation(ctx context.Context, digest [sha256.Size]byte, endpointBase, expectedSAN string) error {
 	endpoint := endpointBase + "/sha256:" + hex.EncodeToString(digest[:])
-	data, err := fetchData(ctx, client, endpoint, int64(policy.MaxProofBytes))
+	data, err := g.fetchData(ctx, endpoint, int64(policy.MaxProofBytes))
 	if err != nil {
 		return fmt.Errorf("fetching attestations: %w", err)
 	}
@@ -131,7 +140,7 @@ func verifyAttestation(ctx context.Context, client *http.Client, digest [sha256.
 
 	var lastErr error
 	for _, att := range envelope.Attestations {
-		ok, err := verifyOneAttestation(ctx, client, att.BundleURL, digest, expectedSAN)
+		ok, err := g.verifyOneAttestation(ctx, att.BundleURL, digest, expectedSAN)
 		if err != nil {
 			lastErr = err
 			continue
@@ -149,11 +158,11 @@ func verifyAttestation(ctx context.Context, client *http.Client, digest [sha256.
 // verifyOneAttestation fetches one bundle and verifies it end to end. It
 // returns (true, nil) when the bundle authenticates the digest and (false,
 // err) when it does not.
-func verifyOneAttestation(ctx context.Context, client *http.Client, bundleURL string, digest [sha256.Size]byte, expectedSAN string) (bool, error) {
+func (g *GitHub) verifyOneAttestation(ctx context.Context, bundleURL string, digest [sha256.Size]byte, expectedSAN string) (bool, error) {
 	if !strings.HasPrefix(bundleURL, "https://") {
 		return false, errors.New("attestation bundle URL is not HTTPS")
 	}
-	compressed, err := fetchData(ctx, client, bundleURL, int64(policy.MaxProofBytes))
+	compressed, err := g.fetchData(ctx, bundleURL, int64(policy.MaxProofBytes))
 	if err != nil {
 		return false, fmt.Errorf("fetching attestation bundle: %w", err)
 	}
@@ -241,15 +250,19 @@ func verifyOneAttestation(ctx context.Context, client *http.Client, bundleURL st
 }
 
 // fetchData is fetchUpdateData, bounded by fetchTimeout as well as ctx.
-func fetchData(ctx context.Context, client *http.Client, endpoint string, limit int64) (data []byte, err error) {
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+func (g *GitHub) fetchData(ctx context.Context, endpoint string, limit int64) (data []byte, err error) {
+	timeout := g.client.Timeout
+	if timeout <= 0 {
+		timeout = fetchTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", fetchUserAgent)
-	resp, err := client.Do(req)
+	req.Header.Set("User-Agent", g.userAgent)
+	resp, err := g.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
