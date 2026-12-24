@@ -1,10 +1,12 @@
 package bunkerverifier
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"slices"
@@ -41,21 +43,44 @@ var (
 // does not authenticate the template or image. Use Releases.Verify before
 // trusting a deployment.
 func CheckTemplate(template []byte, row Deployment, custom bool) error {
+	_, err := checkedConfig(template, row, custom)
+	return err
+}
+
+func checkedConfig(template []byte, row Deployment, custom bool) (*tinfoilconfig.Config, error) {
 	if row.Repo != SandboxRepo() && (custom || row.Repo != MonitorRepo()) {
-		return errors.New("unexpected workload configuration")
+		return nil, errors.New("unexpected workload configuration")
 	}
-	return renderedRelease(template, row, custom)
+	if len(template) == 0 || len(template) > policy.MaxConfigBytes || len(row.Config) == 0 || len(row.Config) > policy.MaxConfigBytes {
+		return nil, errors.New("invalid template or deployment length")
+	}
+	if err := renderedRelease(template, row, custom); err != nil {
+		return nil, err
+	}
+	// Apply the guest's schema, including the version-specific encoding,
+	// after matching the deployment to its trusted template.
+	return yamlconfig.Decode([]byte(row.Config), tinfoilconfig.Options{})
 }
 
 // renderedRelease reports an error unless row's config is the release template
 // with only its parameters bound.
 func renderedRelease(template []byte, row Deployment, custom bool) error {
 	env, err := MeasuredEnvironment(row.Config)
-	if err == nil && isJSONConfig([]byte(row.Config)) {
+	if err != nil {
+		return err
+	}
+	if row.Repo == SandboxRepo() && env[DirectEnv] != "" && env[DirectEnv] != policy.DirectMode {
+		return errors.New("invalid bunker connection mode")
+	}
+	if isJSONConfig([]byte(row.Config)) {
+		var document yaml.Node
+		if err := readYAML(template, &document); err != nil {
+			return err
+		}
 		return renderedJSONRelease(template, row, env, custom)
 	}
 	var want, got yaml.Node
-	if err := errors.Join(err, yaml.Unmarshal(template, &want), yaml.Unmarshal([]byte(row.Config), &got)); err != nil {
+	if err := errors.Join(readYAML(template, &want), readYAML([]byte(row.Config), &got)); err != nil {
 		return err
 	}
 	if row.Repo == SandboxRepo() {
@@ -136,10 +161,11 @@ func bunkerJSONTemplate(want, got map[string]any, env map[string]string, custom 
 func takeOwnChoices(want, got map[string]any, custom bool) {
 	build, _ := got["cvm-version"].(string)
 	release, _ := want["cvm-version"].(string)
-	built, _, _ := strings.Cut(build, "@")
-	pinned, _, _ := strings.Cut(release, "@")
-	if pinned != "" && strings.TrimSuffix(built, cvmGPUBuild) == pinned {
+	if gpu, ok := policy.GPUBuilds[release]; ok && build == gpu && got["gpus"] != nil {
 		want["cvm-version"] = build
+	}
+	if got["gpus"] != nil && !strings.Contains(build, cvmGPUBuild+"@sha256:") {
+		return
 	}
 	for _, name := range customResources {
 		if size, ok := got[name].(float64); ok && size >= 1 && size <= maxSafeInteger && math.Trunc(size) == size {
@@ -149,8 +175,11 @@ func takeOwnChoices(want, got map[string]any, custom bool) {
 	wanted, _ := want["containers"].([]any)
 	running, _ := got["containers"].([]any)
 	if len(wanted) == 1 && len(running) == 1 {
-		container, _ := wanted[0].(map[string]any)
-		deployed, _ := running[0].(map[string]any)
+		container, ok := wanted[0].(map[string]any)
+		deployed, valid := running[0].(map[string]any)
+		if !ok || !valid {
+			return
+		}
 		if want["gpus"] != nil {
 			overlayJSON(container, customGPUContainer)
 		}
@@ -164,7 +193,10 @@ func takeOwnChoices(want, got map[string]any, custom bool) {
 		for _, volume := range added[min(len(volumes), len(added)):] {
 			entry, _ := volume.(map[string]any)
 			name, _ := entry["name"].(string)
-			if !extraVolume.MatchString(name) || slices.ContainsFunc(volumes, func(v any) bool { return v.(map[string]any)["name"] == name }) {
+			if !extraVolume.MatchString(name) || slices.ContainsFunc(volumes, func(v any) bool {
+				declared, ok := v.(map[string]any)
+				return !ok || declared["name"] == name
+			}) {
 				break
 			}
 			volumes = append(volumes, map[string]any{"name": name})
@@ -172,6 +204,44 @@ func takeOwnChoices(want, got map[string]any, custom bool) {
 		}
 		want["volumes"], container["persistent_volumes"] = volumes, mounts
 	}
+}
+
+func readYAML(data []byte, out *yaml.Node) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(yaml.Node)); err != io.EOF {
+		return errors.New("expected one YAML document")
+	}
+	remaining := policy.ConfigNodes
+	return checkYAML(out, 1, &remaining)
+}
+
+func checkYAML(node *yaml.Node, depth int, remaining *int) error {
+	*remaining--
+	if *remaining < 0 || depth > policy.ConfigDepth || node.Kind == yaml.AliasNode || node.Anchor != "" || node.Tag == "!!merge" {
+		return errors.New("expected plain YAML")
+	}
+	if node.Kind == yaml.MappingNode {
+		seen := make(map[string]bool, len(node.Content)/2)
+		for i := 0; i < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+				return errors.New("expected distinct string keys in YAML")
+			}
+			if seen[key.Value] {
+				return fmt.Errorf("duplicate configuration key %q", key.Value)
+			}
+			seen[key.Value] = true
+		}
+	}
+	for _, child := range node.Content {
+		if err := checkYAML(child, depth+1, remaining); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readJSONConfig decodes a JSON config, which must be in its one byte form so
@@ -188,7 +258,7 @@ func rendered(want, got *yaml.Node, path string) bool {
 	if want.Kind != got.Kind || want.Tag != got.Tag || len(want.Content) != len(got.Content) {
 		return false
 	}
-	parameter := want.Value == "" && strings.HasPrefix(path, templateEnvPath) || path == templateVolumeSizePath
+	parameter := want.Value == "" && environmentParameter(path) || path == templateVolumeSizePath
 	if want.Value != got.Value && !parameter {
 		return false
 	}
@@ -233,10 +303,18 @@ func renderedJSON(want, got any, path string) bool {
 		return true
 	case string:
 		got, ok := got.(string)
-		parameter := want == "" && strings.HasPrefix(path, templateEnvPath) || path == templateVolumeSizePath
+		parameter := want == "" && environmentParameter(path) || path == templateVolumeSizePath
 		return ok && (want == got || parameter)
 	}
 	return want == got
+}
+
+func environmentParameter(path string) bool {
+	switch path {
+	case templateEnvPath + OwnerEnv, templateEnvPath + InstanceEnv, templateEnvPath + DirectEnv, templateEnvPath + "MONITOR_OWNER_PUBLIC_KEY":
+		return true
+	}
+	return false
 }
 
 func overlay(node, patch *yaml.Node) {
@@ -273,11 +351,18 @@ func overlayJSON(node, patch map[string]any) {
 // MeasuredEnvironment reads the measured values, rejecting ambiguous names.
 // These values are untrusted until the deployment has been verified.
 func MeasuredEnvironment(raw string) (map[string]string, error) {
+	if len(raw) == 0 || len(raw) > policy.MaxConfigBytes {
+		return nil, errors.New("invalid deployment length")
+	}
 	if isJSONConfig([]byte(raw)) {
 		return measuredJSONEnvironment(raw)
 	}
+	var document yaml.Node
+	if err := readYAML([]byte(raw), &document); err != nil {
+		return nil, err
+	}
 	var config struct{ Containers []struct{ Env []yaml.Node } }
-	if err := yaml.Unmarshal([]byte(raw), &config); err != nil {
+	if err := document.Decode(&config); err != nil {
 		return nil, err
 	}
 	values := map[string]string{}
@@ -316,15 +401,18 @@ func measuredJSONEnvironment(raw string) (map[string]string, error) {
 			if entry.Kind() == jsontext.KindString {
 				continue
 			}
-			var mapping map[string]string
+			var mapping map[string]*string
 			if json.Unmarshal(entry, &mapping) != nil || len(mapping) != 1 {
 				return nil, errors.New("workload requires explicit measured environment mappings")
 			}
 			for name, value := range mapping {
+				if value == nil {
+					return nil, errors.New("workload requires explicit measured environment mappings")
+				}
 				if _, seen := values[name]; seen {
 					return nil, fmt.Errorf("workload environment %s is ambiguous", name)
 				}
-				values[name] = value
+				values[name] = *value
 			}
 		}
 	}

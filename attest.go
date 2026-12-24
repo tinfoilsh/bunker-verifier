@@ -2,6 +2,9 @@ package bunkerverifier
 
 import (
 	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
@@ -32,6 +35,7 @@ type Binding struct {
 }
 
 func (b Binding) Check(env map[string]string) error {
+	actual, present := env[DirectEnv]
 	mode := ""
 	if b.Direct {
 		mode = policy.DirectMode
@@ -41,7 +45,7 @@ func (b Binding) Check(env map[string]string) error {
 		return errors.New("bunker release lacks a measured instance ID")
 	case env[InstanceEnv] != b.Instance:
 		return errors.New("bunker measures instance ID different from the expected one")
-	case env[DirectEnv] != mode:
+	case !present || actual != mode:
 		return errors.New("bunker measures a different connection mode")
 	case b.Owner == "" || env[OwnerEnv] != b.Owner:
 		return errors.New("bunker measures another owner key")
@@ -62,7 +66,21 @@ func VerifyEvidence(v *verify.Verifier, doc, nonce []byte, pin verify.Pin) (*ver
 	if report == nil || report.VerifiedFacts == nil {
 		return nil, errors.New("no verified attestation facts")
 	}
+	config, ok := report.VerifiedFacts.Config()
+	if !ok || !matchesPin(config, pin) {
+		return nil, errors.New("attestation lacks the expected pinned configuration")
+	}
 	return report.VerifiedFacts, nil
+}
+
+// An unnamed custom deployment must be pinned by the caller's embedded
+// configuration. Registry trust on its own authorizes more than one workload.
+func matchesPin(config verify.ConfigVerification, pin verify.Pin) bool {
+	if pin == (verify.Pin{}) {
+		return config.Source == verify.SourceEmbedded && config.Digest != ""
+	}
+	expected, err := RegistryPin(config.Name, config.Digest)
+	return err == nil && config.Source == verify.SourceEndorsement && pin == expected
 }
 
 func HostKeyID() string { return policy.HostKey }
@@ -72,7 +90,15 @@ func EndorsedHostKey(host string, verified Evidence) (ssh.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ssh.NewPublicKey(public)
+	switch key := public.(type) {
+	case ed25519.PublicKey:
+		return ssh.NewPublicKey(key)
+	case *ecdsa.PublicKey:
+		if key.Curve == elliptic.P256() {
+			return ssh.NewPublicKey(key)
+		}
+	}
+	return nil, fmt.Errorf("%s's attested %q key is not an Ed25519 or P-256 key", host, policy.HostKey)
 }
 
 func EndorsedSessionKey(host string, verified Evidence) ([]byte, error) {
@@ -102,6 +128,10 @@ func endorsedKey(host string, verified Evidence, id string) (any, error) {
 	public, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {
 		return nil, fmt.Errorf("attested %q key is not SPKI: %w", id, err)
+	}
+	canonical, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil || hex.EncodeToString(canonical) != data {
+		return nil, fmt.Errorf("attested %q key is not canonical SPKI", id)
 	}
 	return public, nil
 }

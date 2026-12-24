@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -41,7 +40,7 @@ func TestSharedAcceptance(t *testing.T) {
 	want := Binding{Owner: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwner1", Instance: "11111111-1111-4111-8111-111111111111", Direct: true}
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			rendered := config
+			rendered := config + tc.To
 			if tc.From != "" {
 				if strings.Count(config, tc.From) != 1 {
 					t.Fatal("ambiguous fixture substitution")
@@ -77,7 +76,7 @@ func (p *published) FetchReleaseAsset(_ context.Context, repo, tag, name string,
 
 func (p *published) VerifyProvenance(_ context.Context, repo, workflow, ref string, digest [sha256.Size]byte) error {
 	if repo == sandboxRepository {
-		if workflow == "tinfoil-release-publish.yml" && ref == "refs/tags/"+regexp.QuoteMeta(sandboxTag) && digest == sha256.Sum256(p.template) {
+		if workflow == "tinfoil-release-publish.yml" && ref == "refs/tags/"+sandboxTag && digest == sha256.Sum256(p.template) {
 			return nil
 		}
 		if workflow == "tinfoil-release.yml" && ref == "refs/heads/main" && hex.EncodeToString(digest[:]) == imageDigest && p.imageApproved {
@@ -98,6 +97,22 @@ func TestOfficialAndCustomReleases(t *testing.T) {
 	p.imageApproved = true
 	if err := c.Verify(ctx, row); err != nil {
 		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := c.Verify(cancelled, row); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached result ignored cancellation: %v", err)
+	}
+	if err := c.VerifyCustom(ctx, row, func(string) error {
+		t.Fatal("owner approval cannot replace provenance for an official image")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	untrusted := row
+	untrusted.Config = strings.Replace(row.Config, imageDigest, strings.Repeat("a", len(imageDigest)), 1)
+	if err := c.VerifyCustom(ctx, untrusted, func(string) error { return nil }); err == nil {
+		t.Fatal("custom approval replaced official image verification")
 	}
 	row.Config = strings.Replace(row.Config, "ghcr.io/"+sandboxRepository, "ghcr.io/example/custom", 1)
 	if err := c.Verify(ctx, row); err == nil {

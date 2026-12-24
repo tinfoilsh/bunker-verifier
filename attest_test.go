@@ -2,12 +2,16 @@ package bunkerverifier
 
 import (
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
+	"strings"
 	"testing"
 
+	"github.com/tinfoilsh/tinfoil-go/verify"
 	"github.com/tinfoilsh/tinfoil-go/verify/document"
 	"golang.org/x/crypto/ssh"
 )
@@ -51,6 +55,25 @@ func TestEndorsedKeys(t *testing.T) {
 	if _, err := EndorsedSessionKey("example", evidence); err == nil {
 		t.Fatal("accepted an SSH key for Noise")
 	}
+	for _, curve := range []elliptic.Curve{elliptic.P256(), elliptic.P384()} {
+		key, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence["host-ssh"] = spki(key.Public())
+		got, err := EndorsedHostKey("example", evidence)
+		if curve == elliptic.P256() {
+			if err != nil || !key.PublicKey.Equal(got.(ssh.CryptoPublicKey).CryptoPublicKey()) {
+				t.Fatalf("sandbox host key: %v", err)
+			}
+		} else if err == nil {
+			t.Fatal("accepted unsupported host key algorithm")
+		}
+	}
+	evidence["owner-session"] = strings.ToUpper(spki(session.PublicKey()))
+	if _, err := EndorsedSessionKey("example", evidence); err == nil {
+		t.Fatal("accepted noncanonical key encoding")
+	}
 }
 
 func TestRegistryPinBindsRevisionAndConfig(t *testing.T) {
@@ -62,5 +85,18 @@ func TestRegistryPinBindsRevisionAndConfig(t *testing.T) {
 	}
 	if _, err := RegistryPin(name, ""); err == nil {
 		t.Fatal("accepted a missing digest")
+	}
+	config := verify.ConfigVerification{Source: verify.SourceEndorsement, Name: name, Digest: digest}
+	if !matchesPin(config, pin) {
+		t.Fatal("rejected a matching endorsed deployment")
+	}
+	for _, other := range []verify.Pin{{}, {Project: "acme/project@release-1"}, {Project: pin.Project, Repo: SandboxRepo()}, {Project: strings.Replace(pin.Project, "release-1", "release-2", 1)}} {
+		if matchesPin(config, other) {
+			t.Fatalf("accepted a different or incomplete pin: %+v", other)
+		}
+	}
+	config.Source = verify.SourceEmbedded
+	if !matchesPin(config, verify.Pin{}) || matchesPin(config, pin) {
+		t.Fatal("embedded and registry trust were not distinguished")
 	}
 }

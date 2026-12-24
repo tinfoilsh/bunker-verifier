@@ -150,11 +150,13 @@ func TestReleaseTemplateBindsOnlyParameters(t *testing.T) {
 // A Bunker chooses its sizes and the CPU or GPU build of its release's
 // CVM version, with the GPU container settings; nothing else.
 func TestReleaseChoosesSizesAndCVMBuild(t *testing.T) {
-	template := releaseTemplate(jsonConfigVersion)
+	const cpu = "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4"
+	const gpu = "0.15.8+gpu@sha256:5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883"
+	template := strings.Replace(releaseTemplate(jsonConfigVersion), jsonConfigVersion+"@sha256:"+registryConfigDigest, cpu, 1)
 	own := []releaseChange{
 		{"cpus: 4", "cpus: 16\ngpus: 1"},
 		{"memory: 8192", "memory: 131072"},
-		{jsonConfigVersion + "@", jsonConfigVersion + cvmGPUBuild + "@"},
+		{cpu, gpu},
 		{"    cpus: 1.5\n", "    cpus: 1.5\n    runtime: nvidia\n    gpus: all\n"},
 	}
 	for _, test := range []struct {
@@ -164,7 +166,9 @@ func TestReleaseChoosesSizesAndCVMBuild(t *testing.T) {
 	}{
 		{"own sizes and GPU build", nil, ""},
 		{"another CVM build", []releaseChange{{cvmGPUBuild + "@", "+debug@"}}, "differs"},
-		{"another CVM version", []releaseChange{{jsonConfigVersion + cvmGPUBuild, "9.9.9" + cvmGPUBuild}}, "differs"},
+		{"another CVM version", []releaseChange{{gpu, "9.9.9" + cvmGPUBuild + "@sha256:" + registryConfigDigest}}, "differs"},
+		{"another GPU manifest", []releaseChange{{gpu, "0.15.8" + cvmGPUBuild + "@sha256:" + registryConfigDigest}}, "differs"},
+		{"CPU manifest with GPUs", []releaseChange{{gpu, cpu}}, "differs"},
 		{"another image", []releaseChange{{"ghcr.io/" + SandboxRepo() + "@", "ghcr.io/acme/box@"}}, "differs"},
 		{"another change", []releaseChange{{"egress: open", "egress: closed"}}, "differs"},
 	} {
@@ -240,5 +244,24 @@ func TestJSONReleaseConfigIsComparedByValue(t *testing.T) {
 }
 
 func checkSandbox(template []byte, config string) error {
-	return renderedRelease(template, Deployment{Repo: SandboxRepo(), Config: config}, false)
+	return CheckTemplate(template, Deployment{Repo: SandboxRepo(), Config: config}, false)
+}
+
+func TestMeasuredConfigEncoding(t *testing.T) {
+	legacy := releaseTemplate(earlierConfigVersion)
+	jsonTemplate := releaseTemplate(jsonConfigVersion)
+	for _, tc := range []struct{ name, template, config string }{
+		{"YAML for JSON guest", jsonTemplate, jsonTemplate},
+		{"additional document", legacy, legacy + "---\ncpus: 4\n"},
+		{"anchor", legacy, strings.Replace(legacy, "cpus: 4", "cpus: &count 4", 1)},
+		{"duplicate key", legacy, legacy + "cpus: 4\n"},
+		{"unlisted parameter", strings.Replace(legacy, " - HOME", ` - OTHER: ""`, 1), strings.Replace(legacy, " - HOME", ` - OTHER: "other"`, 1)},
+		{"oversize", legacy, legacy + strings.Repeat(" ", policy.MaxConfigBytes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkSandbox([]byte(tc.template), tc.config); err == nil {
+				t.Fatal("accepted invalid deployment encoding")
+			}
+		})
+	}
 }

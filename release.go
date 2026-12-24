@@ -1,6 +1,7 @@
 package bunkerverifier
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +11,6 @@ import (
 	"sync"
 
 	configendorsement "github.com/tinfoilsh/tinfoil-go/endorsement/config"
-	"go.yaml.in/yaml/v3"
 )
 
 type Deployment struct {
@@ -55,14 +55,14 @@ func (c *Releases) template(ctx context.Context, repo, tag string) ([]byte, erro
 	template, ok := c.templates[key]
 	c.mu.Unlock()
 	if ok {
-		return template, nil
+		return bytes.Clone(template), nil
 	}
 	template, err := releaseAsset(ctx, c.source, c.provenance, repo, tag, policy.TemplateName, policy.TemplateWorkflow, configendorsement.MaxConfigSize)
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
-	remember(c.templates, key, template)
+	remember(c.templates, key, bytes.Clone(template))
 	c.mu.Unlock()
 	return template, nil
 }
@@ -105,16 +105,19 @@ func (c *Releases) verify(ctx context.Context, row Deployment, approve func(stri
 	if c == nil || c.source == nil || c.provenance == nil {
 		return errors.New("missing release source or provenance verifier")
 	}
-	if repo != SandboxRepo() && repo != MonitorRepo() || row.Tag == "" || row.Config == "" || row.Tag == "." || row.Tag == ".." {
+	if !officialRepo(repo) || !tagPattern.MatchString(row.Tag) || row.Config == "" || len(row.Config) > policy.MaxConfigBytes {
 		return errors.New("unexpected workload configuration")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	custom := approve != nil
 	template, err := c.template(ctx, repo, row.Tag)
 	if err != nil {
 		return err
 	}
-	var release struct{ Containers []struct{ Image string } }
-	if err := errors.Join(CheckTemplate(template, row, custom), yaml.Unmarshal([]byte(row.Config), &release)); err != nil {
+	release, err := checkedConfig(template, row, custom)
+	if err != nil {
 		return err
 	}
 	if len(release.Containers) == 0 {
@@ -130,14 +133,14 @@ func (c *Releases) verify(ctx context.Context, row Deployment, approve func(stri
 			continue
 		}
 		digest, err := hex.DecodeString(hexDigest)
-		if !built || err != nil || len(digest) != sha256.Size {
+		if !built || err != nil || len(digest) != sha256.Size || !pinnedImage.MatchString(container.Image) {
 			return fmt.Errorf("unexpected image %s", container.Image)
 		}
 		if err := c.image(ctx, repo, [sha256.Size]byte(digest)); err != nil {
 			return fmt.Errorf("image %s: %w", container.Image, err)
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func ConfigDigest(data []byte) string {
