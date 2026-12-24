@@ -1,21 +1,20 @@
 package bunkerverifier
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
-	"strings"
 	"time"
 
-	"github.com/golang/snappy"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	"github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
@@ -26,7 +25,7 @@ import (
 const (
 	attestationsURLFormat = "https://github-proxy.tinfoil.sh/repos/%s/attestations"
 	releaseAssetURLFormat = "https://github.com/%s/releases/download/%s/%s"
-	workflowSANFormat     = `^https://github\.com/%s/\.github/workflows/%s@%s$`
+	workflowSANFormat     = `https://github.com/%s/.github/workflows/%s@%s`
 )
 
 const (
@@ -77,7 +76,7 @@ func NewGitHub(userAgent string, timeout time.Duration) *GitHub {
 // fetchHTTPClient is updateHTTPClient.
 func fetchHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" || req.URL.User != nil {
+		if req.URL.Scheme != "https" || req.URL.User != nil || !releaseHost(req.URL.Host) {
 			return errors.New("update redirects must use HTTPS without credentials")
 		}
 		if len(via) >= fetchMaxRedirects {
@@ -87,19 +86,38 @@ func fetchHTTPClient(timeout time.Duration) *http.Client {
 	}}
 }
 
+func releaseHost(host string) bool {
+	switch host {
+	case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-proxy.tinfoil.sh":
+		return true
+	}
+	return false
+}
+
+func officialRepo(repo string) bool {
+	return repo == SandboxRepo() || repo == MonitorRepo()
+}
+
 func (g *GitHub) FetchReleaseAsset(ctx context.Context, repo, tag, name string, limit int64) ([]byte, error) {
+	if !officialRepo(repo) || !tagPattern.MatchString(tag) || name != policy.TemplateName || limit <= 0 || limit > int64(policy.MaxConfigBytes) {
+		return nil, errors.New("unexpected release asset")
+	}
 	return g.fetchData(ctx, fmt.Sprintf(releaseAssetURLFormat, repo, url.PathEscape(tag), name), limit)
 }
 
 // VerifyProvenance is the CLI's.
 func (g *GitHub) VerifyProvenance(ctx context.Context, repo, workflow, ref string, digest [sha256.Size]byte) error {
-	return g.verifyAttestation(ctx, digest, fmt.Sprintf(attestationsURLFormat, repo), workflowSAN(repo, workflow, ref))
+	build, err := expectedBuild(repo, workflow, ref, digest)
+	if err != nil {
+		return err
+	}
+	return g.verifyAttestation(ctx, fmt.Sprintf(attestationsURLFormat, repo), build)
 }
 
 // workflowSAN is the signing certificate identity of repo's workflow run
 // at a ref matching the pattern ref.
 func workflowSAN(repo, workflow, ref string) string {
-	return fmt.Sprintf(workflowSANFormat, regexp.QuoteMeta(repo), regexp.QuoteMeta(workflow), ref)
+	return fmt.Sprintf(workflowSANFormat, repo, workflow, ref)
 }
 
 // releaseAsset is the CLI's ReleaseAsset: it downloads a GitHub release
@@ -109,7 +127,11 @@ func releaseAsset(ctx context.Context, source ReleaseSource, provenance Provenan
 	if err != nil {
 		return nil, fmt.Errorf("fetching %s: %w", name, err)
 	}
-	if err := provenance.VerifyProvenance(ctx, repo, workflow, releaseTagRef+regexp.QuoteMeta(tag), sha256.Sum256(data)); err != nil {
+	if len(data) == 0 || int64(len(data)) > limit {
+		return nil, errors.New("invalid template length")
+	}
+	data = bytes.Clone(data)
+	if err := provenance.VerifyProvenance(ctx, repo, workflow, releaseTagRef+tag, sha256.Sum256(data)); err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -120,12 +142,12 @@ func releaseAsset(ctx context.Context, source ReleaseSource, provenance Provenan
 // URL in Azure blob storage.
 type attestationEnvelope struct {
 	Attestations []struct {
-		BundleURL string `json:"bundle_url"`
+		Bundle jsontext.Value `json:"bundle"`
 	} `json:"attestations"`
 }
 
-func (g *GitHub) verifyAttestation(ctx context.Context, digest [sha256.Size]byte, endpointBase, expectedSAN string) error {
-	endpoint := endpointBase + "/sha256:" + hex.EncodeToString(digest[:])
+func (g *GitHub) verifyAttestation(ctx context.Context, endpointBase string, build buildExpectation) error {
+	endpoint := endpointBase + "/sha256:" + hex.EncodeToString(build.digest[:])
 	data, err := g.fetchData(ctx, endpoint, int64(policy.MaxProofBytes))
 	if err != nil {
 		return fmt.Errorf("fetching attestations: %w", err)
@@ -139,14 +161,19 @@ func (g *GitHub) verifyAttestation(ctx context.Context, digest [sha256.Size]byte
 	}
 
 	var lastErr error
-	for _, att := range envelope.Attestations {
-		ok, err := g.verifyOneAttestation(ctx, att.BundleURL, digest, expectedSAN)
+	// Verify only the inline bundles. The listing cannot choose a second
+	// destination for requests made by a client holding private credentials.
+	for _, att := range envelope.Attestations[:min(len(envelope.Attestations), policy.MaxBundles)] {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ok, err := verifyOneAttestation(att.Bundle, build)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		if ok {
-			return nil
+			return ctx.Err()
 		}
 	}
 	if lastErr != nil {
@@ -158,26 +185,9 @@ func (g *GitHub) verifyAttestation(ctx context.Context, digest [sha256.Size]byte
 // verifyOneAttestation fetches one bundle and verifies it end to end. It
 // returns (true, nil) when the bundle authenticates the digest and (false,
 // err) when it does not.
-func (g *GitHub) verifyOneAttestation(ctx context.Context, bundleURL string, digest [sha256.Size]byte, expectedSAN string) (bool, error) {
-	if !strings.HasPrefix(bundleURL, "https://") {
-		return false, errors.New("attestation bundle URL is not HTTPS")
-	}
-	compressed, err := g.fetchData(ctx, bundleURL, int64(policy.MaxProofBytes))
-	if err != nil {
-		return false, fmt.Errorf("fetching attestation bundle: %w", err)
-	}
-	// The fetch limit bounds compressed bytes; snappy output can be far
-	// larger, so bound the decoded length before allocating.
-	decodedLen, err := snappy.DecodedLen(compressed)
-	if err != nil {
-		return false, fmt.Errorf("attestation bundle is not valid snappy data: %w", err)
-	}
-	if decodedLen > policy.MaxProofBytes {
-		return false, errors.New("attestation bundle exceeds decompressed size limit")
-	}
-	bundleJSON, err := snappy.Decode(nil, compressed)
-	if err != nil {
-		return false, fmt.Errorf("attestation bundle is not valid snappy data: %w", err)
+func verifyOneAttestation(bundleJSON []byte, build buildExpectation) (bool, error) {
+	if len(bundleJSON) == 0 || len(bundleJSON) > policy.MaxProofBytes {
+		return false, errors.New("invalid attestation bundle length")
 	}
 
 	var b bundle.Bundle
@@ -188,11 +198,11 @@ func (g *GitHub) verifyOneAttestation(ctx context.Context, bundleURL string, dig
 	// Only the v0.3 single-certificate layout is accepted, matching the
 	// SDKs: the legacy x509CertificateChain layout can carry extra CA
 	// certificates under the signing certificate.
-	if b.GetVerificationMaterial().GetX509CertificateChain() != nil {
+	if b.GetMediaType() != policy.BundleType || b.GetVerificationMaterial().GetCertificate() == nil || b.GetVerificationMaterial().GetX509CertificateChain() != nil {
 		return false, errors.New("legacy bundle format not supported")
 	}
 	env := b.GetDsseEnvelope()
-	if env == nil || len(env.GetSignatures()) != 1 {
+	if env == nil || env.GetPayloadType() != policy.PayloadType || len(env.GetSignatures()) != 1 {
 		return false, errors.New("attestation bundle must carry exactly one DSSE signature")
 	}
 
@@ -210,7 +220,7 @@ func (g *GitHub) verifyOneAttestation(ctx context.Context, bundleURL string, dig
 		return false, fmt.Errorf("creating verifier: %w", err)
 	}
 
-	sanMatcher, err := sigverify.NewSANMatcher("", expectedSAN)
+	sanMatcher, err := sigverify.NewSANMatcher(build.signer(), "")
 	if err != nil {
 		return false, fmt.Errorf("creating SAN matcher: %w", err)
 	}
@@ -233,7 +243,7 @@ func (g *GitHub) verifyOneAttestation(ctx context.Context, bundleURL string, dig
 	result, err := verifier.Verify(
 		&b,
 		sigverify.NewPolicy(
-			sigverify.WithArtifactDigest("sha256", digest[:]),
+			sigverify.WithArtifactDigest("sha256", build.digest[:]),
 			sigverify.WithCertificateIdentity(certID),
 		),
 	)
@@ -246,11 +256,17 @@ func (g *GitHub) verifyOneAttestation(ctx context.Context, bundleURL string, dig
 	if result == nil || result.Statement == nil || len(result.Statement.Subject) == 0 {
 		return false, errors.New("verified attestation carries no in-toto subject")
 	}
+	if err := build.check(result); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
 // fetchData is fetchUpdateData, bounded by fetchTimeout as well as ctx.
 func (g *GitHub) fetchData(ctx context.Context, endpoint string, limit int64) (data []byte, err error) {
+	if g == nil || g.client == nil {
+		return nil, errors.New("uninitialized GitHub verifier")
+	}
 	timeout := g.client.Timeout
 	if timeout <= 0 {
 		timeout = fetchTimeout

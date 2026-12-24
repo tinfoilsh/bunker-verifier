@@ -1,138 +1,120 @@
 package bunkerverifier
 
-// These are tinfoil-cli's tests of its attestation check, from
-// internal/selfupdate/attestation_test.go at commit 3f81ebd, with its
-// fixture: the real attestation bundle GitHub serves for the published
-// tinfoil-cli v0.19.9 linux/amd64 archive, snappy-compressed as the
-// attestations API returns it, and that archive's digest. The certificate
-// identity is built as VerifyProvenance builds it for a release tag.
-
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/golang/snappy"
 )
 
-const fixtureSubjectDigest = "6c9bbaf8e7dc4cf1502cfa222cf8badf53386157dd8b433ac2855c4650babb77"
-
-//go:embed testdata/attestation/bundle.snappy
-var fixtureBundleSnappy []byte
-
-//go:embed testdata/attestation/archive.sha256
-var fixtureArchiveSHA256 string
-
-func fixtureDigest(t *testing.T) [sha256.Size]byte {
+// Real workflow attestations for the image and template of the same release.
+func releaseBuild(t *testing.T, image bool) (buildExpectation, []byte) {
 	t.Helper()
-	// Pin the checksum file to the digest the captured bundle attests, so
-	// the fixture pair cannot be swapped for a different release unnoticed.
-	if strings.TrimSpace(fixtureArchiveSHA256) != fixtureSubjectDigest {
-		t.Fatalf("the fixture's digest is %s", fixtureArchiveSHA256)
+	digest := sha256.Sum256(fixture(t, sandboxPath+"tinfoil-config.yml"))
+	workflow, ref, file := "tinfoil-release-publish.yml", "refs/tags/v0.1.61", "template-proof.json"
+	if image {
+		raw, err := hex.DecodeString(imageDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest = [sha256.Size]byte(raw)
+		workflow, ref, file = "tinfoil-release.yml", "refs/heads/main", "image-proof.json"
 	}
-	raw, _ := hex.DecodeString(fixtureSubjectDigest)
-	return [sha256.Size]byte(raw)
-}
-
-// fixtureSAN is the identity of tinfoil-cli's release workflow at tag.
-func fixtureSAN(tag string) string {
-	return workflowSAN("tinfoilsh/tinfoil-cli", "release.yml", releaseTagRef+regexp.QuoteMeta(tag))
-}
-
-// serveBundle serves bundle at every path.
-func serveBundle(t *testing.T, bundle []byte) *httptest.Server {
-	t.Helper()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(bundle)
-	}))
-	t.Cleanup(server.Close)
-	return server
-}
-
-func TestVerifyOneAttestationVerifiesRealBundle(t *testing.T) {
-	server := serveBundle(t, fixtureBundleSnappy)
-	client := &GitHub{client: server.Client()}
-	ok, err := client.verifyOneAttestation(context.Background(), server.URL, fixtureDigest(t), fixtureSAN("v0.19.9"))
-	if err != nil || !ok {
-		t.Fatalf("the real bundle: %v, %v", ok, err)
-	}
-}
-
-func TestVerifyOneAttestationRejects(t *testing.T) {
-	decoded, err := snappy.Decode(nil, fixtureBundleSnappy)
+	build, err := expectedBuild(sandboxRepository, workflow, ref, digest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded[len(decoded)-8] ^= 0x01
-	tampered := snappy.Encode(nil, decoded)
-	// A highly compressible 16 MiB payload decodes far past the 4 MiB
-	// limit while staying small on the wire.
-	bomb := snappy.Encode(nil, bytes.Repeat([]byte{0x20}, 16<<20))
-	for name, tc := range map[string]struct {
-		bundle  []byte
-		digest  [sha256.Size]byte
-		san     string
-		http    bool
-		message string
-	}{
-		"another tag":         {fixtureBundleSnappy, fixtureDigest(t), fixtureSAN("v0.19.10"), false, "does not verify"},
-		"another workflow":    {fixtureBundleSnappy, fixtureDigest(t), workflowSAN("tinfoilsh/tinfoil-cli", "tinfoil-release.yml", releaseTagRef+"v0\\.19\\.9"), false, "does not verify"},
-		"a tampered bundle":   {tampered, fixtureDigest(t), fixtureSAN("v0.19.9"), false, ""},
-		"another digest":      {fixtureBundleSnappy, sha256.Sum256([]byte("not the released archive")), fixtureSAN("v0.19.9"), false, "does not verify"},
-		"an oversized bundle": {bomb, fixtureDigest(t), fixtureSAN("v0.19.9"), false, "decompressed size limit"},
-		"a bundle not on TLS": {fixtureBundleSnappy, fixtureDigest(t), fixtureSAN("v0.19.9"), true, "not HTTPS"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			server := serveBundle(t, tc.bundle)
-			url := server.URL
-			if tc.http {
-				url = strings.Replace(url, "https://", "http://", 1)
+	return build, fixture(t, sandboxPath+file)
+}
+
+func TestSignedReleaseEvidence(t *testing.T) {
+	for _, image := range []bool{false, true} {
+		build, listing := releaseBuild(t, image)
+		var envelope attestationEnvelope
+		if err := json.Unmarshal(listing, &envelope); err != nil || len(envelope.Attestations) != 1 {
+			t.Fatalf("bad fixture: %v", err)
+		}
+		bundle := envelope.Attestations[0].Bundle
+		if ok, err := verifyOneAttestation(bundle, build); !ok || err != nil {
+			t.Fatalf("%s: %v", build.subject, err)
+		}
+		for _, field := range []string{"sig", "payload", "rawBytes", "rootHash", "payloadType", "mediaType"} {
+			key := []byte(`"` + field + `":"`)
+			index := bytes.Index(bundle, key)
+			if index < 0 {
+				t.Fatalf("fixture has no %s", field)
 			}
-			client := &GitHub{client: server.Client()}
-			ok, err := client.verifyOneAttestation(context.Background(), url, tc.digest, tc.san)
-			if ok || err == nil || !strings.Contains(err.Error(), tc.message) {
-				t.Fatalf("got %v, %v, want %q", ok, err, tc.message)
+			damaged := bytes.Clone(bundle)
+			offset := index + len(key)
+			if damaged[offset] == 'A' {
+				damaged[offset] = 'B'
+			} else {
+				damaged[offset] = 'A'
 			}
-		})
+			if ok, err := verifyOneAttestation(damaged, build); ok || err == nil {
+				t.Fatalf("accepted proof with damaged %s", field)
+			}
+		}
+		for name, change := range map[string]func(*buildExpectation){
+			"wrong repository": func(b *buildExpectation) { b.repo = MonitorRepo() },
+			"wrong subject":    func(b *buildExpectation) { b.subject = "unrelated" },
+			"wrong workflow":   func(b *buildExpectation) { b.workflow = "another.yml" },
+			"wrong digest":     func(b *buildExpectation) { b.digest[0] ^= 1 },
+			"wrong ref":        func(b *buildExpectation) { b.ref += "-other" },
+		} {
+			wrong := build
+			change(&wrong)
+			if ok, err := verifyOneAttestation(bundle, wrong); ok || err == nil {
+				t.Fatalf("%s accepted %s", build.subject, name)
+			}
+		}
 	}
 }
 
-// verifyAttestation walks GitHub's listing for the digest to its bundles,
-// and an empty listing is no provenance.
-func TestVerifyAttestationWalksTheListing(t *testing.T) {
-	digest := fixtureDigest(t)
+func TestListingUsesOnlyInlineEvidence(t *testing.T) {
+	build, listing := releaseBuild(t, true)
+	onlyURL := `{"attestations":[{"bundle_url":"https://elsewhere.example/"}]}`
+	answer := string(listing)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" || r.Header.Get("User-Agent") != fetchUserAgent {
-			t.Errorf("sent %v", r.Header)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("User-Agent") != fetchUserAgent ||
+			r.URL.Path != "/sha256:"+imageDigest {
+			t.Error("unexpected provenance request")
 		}
-		var listing attestationEnvelope
-		switch r.URL.Path {
-		case "/bundle":
-			w.Write(fixtureBundleSnappy)
-			return
-		case "/sha256:" + fixtureSubjectDigest:
-			listing.Attestations = append(listing.Attestations, struct {
-				BundleURL string `json:"bundle_url"`
-			}{"https://" + r.Host + "/bundle"})
-		}
-		json.NewEncoder(w).Encode(listing)
+		_, _ = w.Write([]byte(answer))
 	}))
 	defer server.Close()
 	client := NewGitHub("", 0)
 	client.client.Transport = server.Client().Transport
-	if err := client.verifyAttestation(context.Background(), digest, server.URL, fixtureSAN("v0.19.9")); err != nil {
-		t.Fatalf("the listed bundle: %v", err)
+	if err := client.verifyAttestation(t.Context(), server.URL, build); err != nil {
+		t.Fatal(err)
 	}
-	other := sha256.Sum256([]byte("an unattested archive"))
-	if err := client.verifyAttestation(context.Background(), other, server.URL, fixtureSAN("v0.19.9")); err == nil || !strings.Contains(err.Error(), "no attestations") {
-		t.Fatalf("an unlisted digest: %v", err)
+	for _, invalid := range []string{onlyURL, `{"attestations":[]}`, strings.Repeat(" ", policy.MaxProofBytes+1)} {
+		answer = invalid
+		if err := client.verifyAttestation(t.Context(), server.URL, build); err == nil {
+			t.Error("accepted listing without signed evidence")
+		}
+	}
+}
+
+func TestReleaseFetchConstraints(t *testing.T) {
+	client := NewGitHub("", 0)
+	for _, tag := range []string{"", ".", "..", "v1/path", "refs/tags/v1", "v1?query", "v1#fragment"} {
+		if _, err := client.FetchReleaseAsset(t.Context(), sandboxRepository, tag, policy.TemplateName, int64(policy.MaxConfigBytes)); err == nil || !strings.Contains(err.Error(), "unexpected release asset") {
+			t.Fatalf("failed to reject tag %q locally: %v", tag, err)
+		}
+	}
+	for _, target := range []string{"http://github.com", "https://github.com.example", "https://user@github.com", "https://github.com:8443"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if client.client.CheckRedirect(req, nil) == nil {
+			t.Errorf("accepted redirect to %s", target)
+		}
 	}
 }

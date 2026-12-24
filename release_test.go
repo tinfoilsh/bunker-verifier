@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -77,7 +76,7 @@ func (p *published) FetchReleaseAsset(_ context.Context, repo, tag, name string,
 
 func (p *published) VerifyProvenance(_ context.Context, repo, workflow, ref string, digest [sha256.Size]byte) error {
 	if repo == sandboxRepository {
-		if workflow == "tinfoil-release-publish.yml" && ref == "refs/tags/"+regexp.QuoteMeta(sandboxTag) && digest == sha256.Sum256(p.template) {
+		if workflow == "tinfoil-release-publish.yml" && ref == "refs/tags/"+sandboxTag && digest == sha256.Sum256(p.template) {
 			return nil
 		}
 		if workflow == "tinfoil-release.yml" && ref == "refs/heads/main" && hex.EncodeToString(digest[:]) == imageDigest && p.imageApproved {
