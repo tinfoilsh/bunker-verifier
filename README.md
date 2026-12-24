@@ -12,6 +12,9 @@ evidence to identify the session key.
 ```sh
 go test -race ./...
 go vet ./...
+bun install --frozen-lockfile
+bun run check
+bun run test
 ```
 
 ## Reporting Vulnerabilities
