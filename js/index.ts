@@ -715,11 +715,24 @@ async function releaseTemplate(
 ) {
   if (typeof tag !== "string" || !TAG.test(tag))
     return reject("invalid release tag");
+  const release = await download(
+    githubAPI(workload, `releases/tags/${tag}`),
+    `No published release exists for this ${workload}.`,
+    options,
+    GITHUB_API,
+  );
+  // Browsers cannot download release assets, so the tag's file must be the published one.
   const text = await download(
     `https://raw.githubusercontent.com/${REPOS[workload]}/${tag}/${policy.templateName}`,
     `No release config exists for this ${workload}.`,
     options,
   );
+  const digest = bytesToHex(sha256(new TextEncoder().encode(text)));
+  const asset = JSON.parse(release)?.assets?.find(
+    (a: { name?: string }) => a?.name === policy.templateName,
+  );
+  if (asset?.digest !== `sha256:${digest}`)
+    return reject("release config differs from the published release");
   await verifyProvenance(
     workload,
     {
@@ -727,7 +740,7 @@ async function releaseTemplate(
       ref: `refs/tags/${tag}`,
       subject: policy.templateName,
     },
-    bytesToHex(sha256(new TextEncoder().encode(text))),
+    digest,
     "release config",
     options,
   );

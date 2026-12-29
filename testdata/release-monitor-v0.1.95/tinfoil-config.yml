@@ -1,0 +1,62 @@
+# Provisioning sets the measured owner public key.
+cvm-version: 0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4
+cvm-network:
+  inbound-ports: [443, 22]
+cpus: 2
+memory: 2048
+
+shim:
+  upstream-port: 8080
+  authenticated: false
+  paths:
+    - /healthz
+    # Owner sessions are Noise handshakes to owner-session, signed by the measured owner key.
+    - /owner/ws
+  origins:
+    - https://console.tinfoil.sh
+    - https://terminal.tinfoil.sh
+
+networks:
+  upstream:
+    egress: open
+
+attested-keys:
+  - id: host-ssh
+    key: ed25519
+    uid: 0
+    gid: 0
+  - id: owner-session
+    key: x25519
+    uid: 0
+    gid: 0
+
+containers:
+  - name: monitor
+    image: "ghcr.io/tinfoilsh/confidential-agent-monitor@sha256:dbd04ea233a71e2a2362542daf1f88466e62615d9515d52b9d736c307bbf8d9d" # v0.1.95
+    # The Monitor holds keys and tokens; root/cvm_admin also lets it launch namespaces.
+    cvm_admin: true
+    user: "0:0"
+    keys: [host-ssh, owner-session]
+    ports: ["22:2223"]
+    networks: [upstream]
+    env:
+      - MONITOR_OWNER_PUBLIC_KEY: ""
+      - TINFOIL_STORAGE_BUCKET
+      - AWS_CONTAINER_CREDENTIALS_FULL_URI
+    secrets:
+      - AWS_CONTAINER_AUTHORIZATION_TOKEN
+    command:
+      - -production
+      - -connector-workers
+      - -ssh-host-key
+      - /run/tinfoil/keys/host-ssh/private_key.pem
+      - -owner-session-key
+      - /run/tinfoil/keys/owner-session/private_key.pem
+      - -api
+      - 0.0.0.0:8080
+      - -listen
+      - 0.0.0.0:2223
+    read_only: true
+    tmpfs:
+      /tmp: rw,noexec,nosuid,nodev,size=64m
+    restart: always

@@ -17,6 +17,8 @@ import cases from "../testdata/acceptance.json";
 import monitorProof from "../testdata/browser/monitor-build.json";
 import sandboxProof from "../testdata/release-v0.1.61/image-proof.json";
 import templateProof from "../testdata/release-v0.1.61/template-proof.json";
+import monitorImageProof from "../testdata/release-monitor-v0.1.95/image-proof.json";
+import monitorTemplateProof from "../testdata/release-monitor-v0.1.95/template-proof.json";
 
 const config = await Bun.file(
   new URL("../testdata/release-v0.1.61/rendered.json", import.meta.url),
@@ -39,15 +41,29 @@ const release = {
   repo: "tinfoilsh/confidential-agent-sandbox",
   current_tag: "v0.1.61",
 };
-// Serves the signed v0.1.61 release, and each image proof in turn.
-const releaseFetch = (...imageProofs: object[]) =>
+const monitorYAML = await Bun.file(
+  new URL(
+    "../testdata/release-monitor-v0.1.95/tinfoil-config.yml",
+    import.meta.url,
+  ),
+).text();
+// Serves a published release, sandbox v0.1.61 by default, and each image proof in turn.
+const releaseFetch = (
+  imageProofs: object[] = [],
+  yaml = releaseYAML,
+  yamlProof: object = templateProof,
+) =>
   spyOn(globalThis, "fetch").mockImplementation((async (url: string) => {
+    const digest = bytesToHex(sha256(encode(yaml)));
     if (url.startsWith("https://raw.githubusercontent.com/"))
-      return new Response(releaseYAML);
+      return new Response(yaml);
     if (url.endsWith("/releases/latest"))
       return Response.json({ tag_name: release.current_tag });
-    if (url.endsWith(bytesToHex(sha256(encode(releaseYAML)))))
-      return Response.json(templateProof);
+    if (url.includes("/releases/tags/"))
+      return Response.json({
+        assets: [{ name: "tinfoil-config.yml", digest: `sha256:${digest}` }],
+      });
+    if (url.endsWith(digest)) return Response.json(yamlProof);
     return Response.json(imageProofs.shift());
   }) as typeof fetch);
 const rowFor = (config: string) => ({
@@ -194,12 +210,7 @@ test("Perimeter verification requires its own image and owner", async () => {
   expect(() => read("other")).toThrow("MONITOR_OWNER_PUBLIC_KEY");
   // A release config without the publish workflow's signature is refused,
   // even when the deployment matches it.
-  const proof = spyOn(globalThis, "fetch").mockImplementation((async (
-    url: string,
-  ) =>
-    url.startsWith("https://raw.githubusercontent.com/")
-      ? new Response(trusted[0])
-      : Response.json(templateProof)) as typeof fetch);
+  const proof = releaseFetch([], trusted[0]);
   try {
     await expect(
       verifyMonitor(
@@ -214,11 +225,36 @@ test("Perimeter verification requires its own image and owner", async () => {
   }
   monitor.containers[0].image = expectedImage;
   expect(() => read(expected.owner)).toThrow("unexpected image");
+  const deployed = parse(monitorYAML);
+  deployed.containers[0].env[0].MONITOR_OWNER_PUBLIC_KEY = expected.owner;
+  const row = { ...rowFor(canonicalize(deployed)!), current_tag: "v0.1.95" };
+  const served = releaseFetch(
+    [monitorImageProof],
+    monitorYAML,
+    monitorTemplateProof,
+  );
+  const verify = () =>
+    verifyMonitor(row, registry, expected.owner, new AbortController().signal);
+  try {
+    served.mockImplementationOnce((async () =>
+      Response.json({ assets: [] })) as unknown as typeof fetch);
+    await expect(verify()).rejects.toThrow("differs from the published");
+    expect(await verify()).toEqual({
+      url: row.connections.production.url,
+      trust: {
+        kind: "projectPin",
+        project: `acme/test@release@sha256:${row.connections.production.config_digest}`,
+        registryIDs: [registry],
+      },
+    });
+  } finally {
+    served.mockRestore();
+  }
 });
 
 test("a failed official build check cannot fall back to custom approval", async () => {
   const row = rowFor(config);
-  const proof = releaseFetch(monitorProof, sandboxProof);
+  const proof = releaseFetch([monitorProof, sandboxProof]);
   const signal = new AbortController().signal;
   const verify = () =>
     verifySandbox(row, registry, expected, signal, () => true);
