@@ -24,6 +24,8 @@ import policy from "../policy.json";
 
 type Container = {
   domain: string;
+  repo?: string;
+  current_tag?: string;
   config?: string;
   connections?: {
     production?: {
@@ -61,6 +63,7 @@ const REPOS = policy.repositories;
 const OIDC_ISSUER = policy.issuer;
 const BUILD_REF = policy.imageRef;
 const COMMIT = new RegExp(policy.commitPattern);
+const TAG = new RegExp(policy.tagPattern);
 const DIGEST = /^[0-9a-f]{64}$/;
 const MAX_PROOF_BYTES = policy.maxProofBytes;
 // One SSH public key line, perhaps with a comment, or the spelling older resources measure.
@@ -81,21 +84,6 @@ const PERIMETERLESS_INBOUND_PORTS = policy.directPorts;
 // Perimeterless sandboxes that have not been updated still measure this TLS mode.
 const PERIMETERLESS_TLS_MODE = policy.directTLS;
 export const OWNER_SOCKET = "/owner/ws";
-// CVM builds a sandbox may pin besides a template's own, each checked against
-// the template of the build it stands in for.
-const SANDBOX_TEMPLATE =
-  "0.15.5-rc.3@sha256:2aec25a363b4eedc87d0d813d4cdf63885d2efbe13cbef87499afe2ab4d09454";
-const MONITOR_TEMPLATE =
-  "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4";
-const SANDBOX_CVM_BUILDS = new Map<string, string>();
-// CVM builds a running Perimeter may still pin, each checked against the template that replaced its own.
-const MONITOR_CVM_BUILDS = new Map<string, string>();
-for (const [cpu, gpu] of Object.entries(policy.gpuBuilds)) {
-  SANDBOX_CVM_BUILDS.set(cpu, SANDBOX_TEMPLATE);
-  SANDBOX_CVM_BUILDS.set(gpu, SANDBOX_TEMPLATE);
-  MONITOR_CVM_BUILDS.set(cpu, MONITOR_TEMPLATE);
-  MONITOR_CVM_BUILDS.set(gpu, MONITOR_TEMPLATE);
-}
 // Sizes a sandbox chooses for itself; its host bounds them.
 const SANDBOX_RESOURCES = policy.resources;
 const GPU_CONTAINER = policy.gpuContainer;
@@ -103,22 +91,6 @@ const GPU_CONTAINER = policy.gpuContainer;
 const EXTRA_VOLUME = new RegExp(policy.volumePattern);
 // A sandbox image by digest, from a Tinfoil release or its owner's own build.
 const SANDBOX_IMAGE = new RegExp(`(${policy.imagePattern})`);
-// Toolchain packs a sandbox release may measure, newest first.
-const ALLOWED_WRAPS = [
-  {
-    repo: "nix/sandbox-toolchain@vc0bn5x39xjalz9q0dyrk1s8w1wzqvgv",
-    mwp: "ddedddc1aaab545b04586ba48108e6d262e22d6d2006c931a87e9769ca539a7b_96441036800_2ad78ae0-6a47-52ba-a657-4bad159b1ff2",
-  },
-  {
-    repo: "nix/sandbox-toolchain@3ihjxavsi7h20k860bppgczg3ry09fwb",
-    mwp: "07ef8039a204ef98bdae69c25fcc26ee100c967e573c0a0c653a1ea83cbc6399_93396746240_443d6531-7126-5e2d-99d6-4757224dca61",
-  },
-  {
-    repo: "nix/sandbox-toolchain@s0v9sdpa9d1ydjkkpm1877h7z7i7wy5s",
-    mwp: "0c9f44f757bb7ca8d1750268057219907cfe46459e64a2bf410ef411d7b47154_87658479616_307c8726-fde5-55e1-bb1f-9c7e1b391f9c",
-  },
-];
-
 export type SandboxMode = "perimeter" | "perimeterless";
 export const NO_MONITOR: Readonly<Record<SandboxMode, string>> = Object.freeze({
   perimeter: "",
@@ -191,7 +163,6 @@ export type RegistryTarget = ReturnType<typeof registryTarget>;
 // The returned pin must still be verified against fresh SDK evidence.
 export async function verifySandbox(
   row: Container,
-  templates: string[],
   registry: string,
   expected: { owner: string; instance_id: string; mode: SandboxMode },
   signal: AbortSignal,
@@ -199,7 +170,14 @@ export async function verifySandbox(
 ) {
   signal.throwIfAborted();
   const config = configBytes(row.config);
-  const image = sandboxImage(templates, config, expected);
+  // As in Go, a sandbox deployed from its own config, which has no repo, is
+  // checked against the latest release.
+  const tag =
+    row.repo === REPOS.sandbox
+      ? row.current_tag
+      : await latestTag("sandbox", { signal });
+  const template = await releaseTemplate("sandbox", tag, { signal });
+  const image = sandboxImage([template], config, expected);
   const target = sandboxTarget(row, config, registry);
   const built = imagePattern("sandbox").exec(image)?.[1];
   if (built) await verifyImage("sandbox", built, { signal });
@@ -211,14 +189,16 @@ export async function verifySandbox(
 
 export async function verifyMonitor(
   row: Container,
-  templates: string[],
   registry: string,
   owner: string,
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
   const config = configBytes(row.config);
-  const digest = monitorDigest(templates, config, { owner });
+  const template = await releaseTemplate("monitor", row.current_tag, {
+    signal,
+  });
+  const digest = monitorDigest([template], config, { owner });
   const target = registryTarget(row, config, registry);
   await verifyImage("monitor", digest, { signal });
   signal.throwIfAborted();
@@ -356,12 +336,19 @@ function attested(config: Uint8Array) {
   return doc as Record<string, unknown>;
 }
 
-// The compiled-in template that pins the same CVM as the attested config, or
-// the one an allowed build stands in for.
+// cvmimage releases each CVM version as a CPU build and a GPU build.
+function isGPUBuild(release: string, build: string) {
+  const listed = (policy.gpuBuilds as Record<string, string>)[release];
+  if (listed) return build === listed;
+  const [version, cpu] = release.split("@sha256:");
+  const [built, gpu = ""] = build.split("@sha256:");
+  return !!cpu && built === `${version}+gpu` && DIGEST.test(gpu) && gpu !== cpu;
+}
+
+// The template for the CVM the config pins, or for the CPU build of its GPU one.
 function pinned(
   templates: string[],
   config: Record<string, unknown>,
-  builds: Map<string, string>,
 ): Record<string, any> {
   const version = config["cvm-version"];
   if (typeof version !== "string" || !version)
@@ -369,10 +356,9 @@ function pinned(
   const parsed = templates.map(
     (template) => readConfig(template, false) as Record<string, any>,
   );
-  const pin = builds.get(version);
   const template =
     parsed.find((item) => item["cvm-version"] === version) ??
-    (pin ? parsed.find((item) => item["cvm-version"] === pin) : undefined) ??
+    parsed.find((item) => isGPUBuild(item["cvm-version"], version)) ??
     reject("unexpected cvm-version");
   return structuredClone({ ...template, "cvm-version": version });
 }
@@ -479,10 +465,7 @@ function applyGPU(
   deployment: Record<string, unknown>,
 ) {
   const { gpus } = deployment;
-  if (
-    (gpus !== undefined) !==
-    Object.values(policy.gpuBuilds).includes(expected["cvm-version"])
-  )
+  if ((gpus !== undefined) !== expected["cvm-version"].includes("+gpu@"))
     reject("GPU selection does not match the runtime");
   if (gpus !== undefined) {
     expected.gpus = gpus;
@@ -512,7 +495,7 @@ export const monitorDigest = (
   expect: { owner: string },
 ) => {
   const deployment = attested(config);
-  const expected = pinned(templates, deployment, MONITOR_CVM_BUILDS);
+  const expected = pinned(templates, deployment);
   applyGPU(expected, deployment);
   return check(
     imagePattern("monitor"),
@@ -535,7 +518,7 @@ export const sandboxImage = (
   },
 ) => {
   const deployment = attested(config);
-  const expected = pinned(templates, deployment, SANDBOX_CVM_BUILDS);
+  const expected = pinned(templates, deployment);
   const { volumes } = deployment;
   const names = new Set(expected.volumes.map((v: { name: string }) => v.name));
   applyGPU(expected, deployment);
@@ -552,10 +535,6 @@ export const sandboxImage = (
   if (expect.mode === "perimeterless") {
     expected["cvm-network"] = { "inbound-ports": PERIMETERLESS_INBOUND_PORTS };
   }
-  // Sandbox releases without the owner socket are still running; their shim.paths lacks it.
-  const withoutSocket = JSON.stringify(
-    expected.shim.paths.filter((path: string) => path !== OWNER_SOCKET),
-  );
   return check(
     SANDBOX_IMAGE,
     expected,
@@ -565,45 +544,40 @@ export const sandboxImage = (
       SANDBOX_INSTANCE_ID: (v) => UUID.test(v) && v === expect.instance_id,
       NO_MONITOR: (v) => v === NO_MONITOR[expect.mode],
     },
-    (path, value) => {
-      if (allowResourceSize(expected, path, value)) return true;
-      if (path.length === 2 && path[0] === "models") {
-        // The rest of the model is then matched against the pack it names.
-        Object.assign(
-          expected.models[+path[1]],
-          ALLOWED_WRAPS.find(
-            (wrap) => wrap.mwp === (value as { mwp?: unknown } | null)?.mwp,
-          ) ?? reject("unexpected toolchain pack"),
-        );
-        return false;
-      }
-      return expect.mode === "perimeter"
-        ? path.join(".") === "shim.paths" &&
-            JSON.stringify(value) === withoutSocket
-        : path.join(".") === "shim.tls-mode" &&
-            value === PERIMETERLESS_TLS_MODE;
-    },
+    (path, value) =>
+      allowResourceSize(expected, path, value) ||
+      (expect.mode === "perimeterless" &&
+        path.join(".") === "shim.tls-mode" &&
+        value === PERIMETERLESS_TLS_MODE),
   );
 };
 
 // Policy for the certificate itself; equal source and signer commits tie the
 // build to the main commit it ran from.
 type BuildRun = { commit: string; run: string };
-const signerOf = (repo: string) =>
-  `https://github.com/${repo}/.github/workflows/${policy.imageWorkflow}@${BUILD_REF}`;
+// What a release signs: the workflow that ran, its ref and the subject's name.
+type Signed = { workflow: string; ref: string; subject: string };
+const signedImage = (workload: Workload): Signed => ({
+  workflow: policy.imageWorkflow,
+  ref: BUILD_REF,
+  subject: policy.imageRegistry + REPOS[workload],
+});
+const signerOf = (repo: string, { workflow, ref }: Signed) =>
+  `https://github.com/${repo}/.github/workflows/${workflow}@${ref}`;
 const buildPolicy = (
   workload: Workload,
+  signed: Signed,
   seen: (run: BuildRun) => void,
 ): VerificationPolicy => {
   const repo = REPOS[workload];
-  const signer = signerOf(repo);
+  const signer = signerOf(repo, signed);
   return new AllOf([
     new Identity({ identity: signer, issuer: OIDC_ISSUER }),
     new OIDCBuildSignerURI(signer),
     new OIDCSourceRepositoryURI(`https://github.com/${repo}`),
     new OIDCSourceRepositoryIdentifier(policy.repositoryIDs[workload]),
     new OIDCSourceRepositoryOwnerIdentifier(policy.organizationID),
-    new OIDCSourceRepositoryRef(BUILD_REF),
+    new OIDCSourceRepositoryRef(signed.ref),
     new OIDCBuildTrigger(policy.trigger),
     new OIDCRunnerEnvironment(policy.runner),
     {
@@ -623,7 +597,7 @@ const buildPolicy = (
   ]);
 };
 
-// The signed SLSA statement must describe the image and the same workflow,
+// The signed SLSA statement must describe the subject and the same workflow,
 // commit and run as the verified certificate.
 export function checkStatement(
   payloadType: string,
@@ -631,6 +605,7 @@ export function checkStatement(
   workload: Workload,
   digest: string,
   build: BuildRun,
+  signed = signedImage(workload),
 ) {
   const repo = REPOS[workload];
   const definition = statement?.predicate?.buildDefinition;
@@ -644,21 +619,21 @@ export function checkStatement(
     Array.isArray(statement.subject) &&
     statement.subject.some(
       (s: { name?: string; digest?: { sha256?: string } }) =>
-        s?.name === policy.imageRegistry + repo && s.digest?.sha256 === digest,
+        s?.name === signed.subject && s.digest?.sha256 === digest,
     ) &&
     definition?.buildType === policy.buildType &&
     workflow?.repository === `https://github.com/${repo}` &&
-    workflow.ref === BUILD_REF &&
-    workflow.path === `.github/workflows/${policy.imageWorkflow}` &&
+    workflow.ref === signed.ref &&
+    workflow.path === `.github/workflows/${signed.workflow}` &&
     github?.event_name === policy.trigger &&
     github.runner_environment === policy.runner &&
     github.repository_id === policy.repositoryIDs[workload] &&
     github.repository_owner_id === policy.organizationID &&
     Array.isArray(definition.resolvedDependencies) &&
     definition.resolvedDependencies[0]?.uri ===
-      `git+https://github.com/${repo}@${BUILD_REF}` &&
+      `git+https://github.com/${repo}@${signed.ref}` &&
     definition.resolvedDependencies?.[0]?.digest?.gitCommit === build.commit &&
-    details?.builder?.id === signerOf(repo) &&
+    details?.builder?.id === signerOf(repo, signed) &&
     details.metadata?.invocationId === build.run
   );
 }
@@ -679,45 +654,124 @@ async function bounded(response: Response) {
   return utf8.decode(await new Blob(chunks as BlobPart[]).arrayBuffer());
 }
 
+type FetchOptions = {
+  fetch?: (url: string, options: RequestInit) => Promise<Response>;
+  signal?: AbortSignal;
+};
+
+async function download(
+  url: string,
+  missing: string,
+  { fetch = globalThis.fetch, signal }: FetchOptions,
+  headers?: Record<string, string>,
+) {
+  const response = await fetch(url, {
+    headers,
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) throw new Error(missing);
+  return bounded(response);
+}
+
+const GITHUB_API = {
+  Accept: "application/vnd.github+json",
+  "X-GitHub-Api-Version": "2022-11-28",
+};
+const githubAPI = (workload: Workload, path: string) =>
+  `https://github-proxy.tinfoil.sh/repos/${REPOS[workload]}/${path}`;
+
 // Accepts an image only with Sigstore provenance from the approved release
 // workflow, including its transparency-log inclusion proof.
 export async function verifyImage(
   workload: Workload,
   digest: string,
-  {
-    fetch = globalThis.fetch,
-    signal,
-  }: {
-    fetch?: (url: string, options: RequestInit) => Promise<Response>;
-    signal?: AbortSignal;
-  } = {},
+  options: FetchOptions = {},
 ) {
-  signal?.throwIfAborted();
+  options.signal?.throwIfAborted();
   if (
     !Object.hasOwn(REPOS, workload) ||
     typeof digest !== "string" ||
     !DIGEST.test(digest)
   )
     return reject("invalid image identity");
-  const repo = REPOS[workload];
-  const response = await fetch(
-    `https://github-proxy.tinfoil.sh/repos/${repo}/attestations/sha256:${digest}`,
-    {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-      credentials: "omit",
-      redirect: "error",
-      cache: "no-store",
-      signal,
-    },
+  await verifyProvenance(
+    workload,
+    signedImage(workload),
+    digest,
+    "image",
+    options,
   );
-  if (!response.ok)
-    throw new Error(
-      `No approved build evidence exists for this ${workload} image.`,
-    );
-  const listed = JSON.parse(await bounded(response))?.attestations;
+}
+
+// The release's own config, accepted only with the publish workflow's provenance
+// over its bytes, so the host that serves them is not trusted.
+async function releaseTemplate(
+  workload: Workload,
+  tag: string | undefined,
+  options: FetchOptions = {},
+) {
+  if (typeof tag !== "string" || !TAG.test(tag))
+    return reject("invalid release tag");
+  const release = await download(
+    githubAPI(workload, `releases/tags/${tag}`),
+    `No published release exists for this ${workload}.`,
+    options,
+    GITHUB_API,
+  );
+  // Browsers cannot download release assets, so the tag's file must be the published one.
+  const text = await download(
+    `https://raw.githubusercontent.com/${REPOS[workload]}/${tag}/${policy.templateName}`,
+    `No release config exists for this ${workload}.`,
+    options,
+  );
+  const digest = bytesToHex(sha256(new TextEncoder().encode(text)));
+  const asset = JSON.parse(release)?.assets?.find(
+    (a: { name?: string }) => a?.name === policy.templateName,
+  );
+  if (asset?.digest !== `sha256:${digest}`)
+    return reject("release config differs from the published release");
+  await verifyProvenance(
+    workload,
+    {
+      workflow: policy.templateWorkflow,
+      ref: `refs/tags/${tag}`,
+      subject: policy.templateName,
+    },
+    digest,
+    "release config",
+    options,
+  );
+  return text;
+}
+
+async function latestTag(workload: Workload, options: FetchOptions) {
+  const release = await download(
+    githubAPI(workload, "releases/latest"),
+    `The latest ${workload} release could not be read.`,
+    options,
+    GITHUB_API,
+  );
+  return JSON.parse(release)?.tag_name as string | undefined;
+}
+
+async function verifyProvenance(
+  workload: Workload,
+  signed: Signed,
+  digest: string,
+  what: string,
+  options: FetchOptions,
+) {
+  const { signal } = options;
+  const proofs = await download(
+    githubAPI(workload, `attestations/sha256:${digest}`),
+    `No approved build evidence exists for this ${workload} ${what}.`,
+    options,
+    GITHUB_API,
+  );
+  const listed = JSON.parse(proofs)?.attestations;
   const verifier = new SigstoreVerifier({
     tlogThreshold: 1,
     ctlogThreshold: 1,
@@ -740,12 +794,12 @@ export async function verifyImage(
       let build: BuildRun | undefined;
       const { payloadType, payload } = await verifier.verifyDsse(
         bundle as SigstoreBundle,
-        buildPolicy(workload, (run) => (build = run)),
+        buildPolicy(workload, signed, (run) => (build = run)),
       );
       const statement = JSON.parse(utf8.decode(payload));
       if (
         build &&
-        checkStatement(payloadType, statement, workload, digest, build)
+        checkStatement(payloadType, statement, workload, digest, build, signed)
       ) {
         signal?.throwIfAborted();
         return;
@@ -755,6 +809,6 @@ export async function verifyImage(
     }
   }
   throw new Error(
-    `This ${workload} image was not built by an approved release.`,
+    `This ${workload} ${what} was not built by an approved release.`,
   );
 }
