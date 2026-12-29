@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import canonicalize from "canonicalize";
-import { stringify } from "yaml";
+import { parse, stringify } from "yaml";
 import {
   attestedHostKey,
   attestedSessionKey,
@@ -14,14 +14,18 @@ import {
   verifySandbox,
 } from "./index";
 import cases from "../testdata/acceptance.json";
-import template from "../testdata/browser/sandbox-config.json";
 import monitorProof from "../testdata/browser/monitor-build.json";
 import sandboxProof from "../testdata/release-v0.1.61/image-proof.json";
+import templateProof from "../testdata/release-v0.1.61/template-proof.json";
 
 const config = await Bun.file(
   new URL("../testdata/release-v0.1.61/rendered.json", import.meta.url),
 ).text();
-const templates = [JSON.stringify(template)];
+const releaseYAML = await Bun.file(
+  new URL("../testdata/release-v0.1.61/tinfoil-config.yml", import.meta.url),
+).text();
+const template = parse(releaseYAML);
+const templates = [releaseYAML];
 const expected = {
   owner: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwner1",
   instance_id: "11111111-1111-4111-8111-111111111111",
@@ -31,7 +35,23 @@ const expectedImage =
   "ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:e023c7961fea9ee1d1118008b152dba5b6687ec0a16dc7e6f41ba189bdcef767";
 const encode = (raw: string) => new TextEncoder().encode(raw);
 const registry = "https://registry.tinfoil.sh/scopes/" + "0".repeat(32);
+const release = {
+  repo: "tinfoilsh/confidential-agent-sandbox",
+  current_tag: "v0.1.61",
+};
+// Serves the signed v0.1.61 release, and each image proof in turn.
+const releaseFetch = (...imageProofs: object[]) =>
+  spyOn(globalThis, "fetch").mockImplementation((async (url: string) => {
+    if (url.startsWith("https://raw.githubusercontent.com/"))
+      return new Response(releaseYAML);
+    if (url.endsWith("/releases/latest"))
+      return Response.json({ tag_name: release.current_tag });
+    if (url.endsWith(bytesToHex(sha256(encode(releaseYAML)))))
+      return Response.json(templateProof);
+    return Response.json(imageProofs.shift());
+  }) as typeof fetch);
 const rowFor = (config: string) => ({
+  ...release,
   domain: "example.test",
   config,
   connections: {
@@ -172,26 +192,23 @@ test("Perimeter verification requires its own image and owner", async () => {
   monitor.memory = 16384;
   expect(read(expected.owner)).toBe(digest);
   expect(() => read("other")).toThrow("MONITOR_OWNER_PUBLIC_KEY");
-  const row = rowFor(canonicalize(monitor)!);
-  const proof = spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json(monitorProof),
-  );
+  // A release config without the publish workflow's signature is refused,
+  // even when the deployment matches it.
+  const proof = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string,
+  ) =>
+    url.startsWith("https://raw.githubusercontent.com/")
+      ? new Response(trusted[0])
+      : Response.json(templateProof)) as typeof fetch);
   try {
-    const target = await verifyMonitor(
-      row,
-      trusted,
-      registry,
-      expected.owner,
-      new AbortController().signal,
-    );
-    expect(target).toEqual({
-      url: row.connections.production.url,
-      trust: {
-        kind: "projectPin",
-        project: `acme/test@release@sha256:${row.connections.production.config_digest}`,
-        registryIDs: [registry],
-      },
-    });
+    await expect(
+      verifyMonitor(
+        rowFor(canonicalize(monitor)!),
+        registry,
+        expected.owner,
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("release config was not built by an approved release");
   } finally {
     proof.mockRestore();
   }
@@ -201,12 +218,10 @@ test("Perimeter verification requires its own image and owner", async () => {
 
 test("a failed official build check cannot fall back to custom approval", async () => {
   const row = rowFor(config);
-  const proof = spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(Response.json(monitorProof))
-    .mockResolvedValueOnce(Response.json(sandboxProof));
+  const proof = releaseFetch(monitorProof, sandboxProof);
   const signal = new AbortController().signal;
   const verify = () =>
-    verifySandbox(row, templates, registry, expected, signal, () => true);
+    verifySandbox(row, registry, expected, signal, () => true);
   try {
     await expect(verify()).rejects.toThrow("approved release");
     expect(await verify()).toEqual({
@@ -241,29 +256,33 @@ test("a custom image needs explicit approval and pins the same bytes", async () 
     },
   };
   const signal = new AbortController().signal;
+  const proof = releaseFetch();
   let approvals = 0;
-  await expect(
-    verifySandbox(row, templates, "", expected, AbortSignal.abort(), () => {
-      approvals++;
-      return true;
-    }),
-  ).rejects.toThrow();
-  expect(approvals).toBe(0);
-  await expect(
-    verifySandbox(row, templates, "", expected, signal),
-  ).rejects.toThrow("approval");
-  await expect(
-    verifySandbox(row, templates, "", expected, signal, () => false),
-  ).rejects.toThrow("approval");
-  const target = await verifySandbox(
-    row,
-    templates,
-    "",
-    expected,
-    signal,
-    (value) => value === image,
-  );
-  expect(target.trust).toEqual({ kind: "embeddedConfig", bytes });
+  try {
+    await expect(
+      verifySandbox(row, "", expected, AbortSignal.abort(), () => {
+        approvals++;
+        return true;
+      }),
+    ).rejects.toThrow();
+    expect(approvals).toBe(0);
+    await expect(verifySandbox(row, "", expected, signal)).rejects.toThrow(
+      "approval",
+    );
+    await expect(
+      verifySandbox(row, "", expected, signal, () => false),
+    ).rejects.toThrow("approval");
+    const target = await verifySandbox(
+      row,
+      "",
+      expected,
+      signal,
+      (value) => value === image,
+    );
+    expect(target.trust).toEqual({ kind: "embeddedConfig", bytes });
+  } finally {
+    proof.mockRestore();
+  }
 });
 
 test("each protocol uses its own attested key", () => {
